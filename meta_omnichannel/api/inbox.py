@@ -346,8 +346,16 @@ def send_message(conversation: str, text: str, client_nonce: str) -> dict:
 			text=text,
 			client_nonce=client_nonce,
 		)
+	if conv.provider == "Instagram":
+		from meta_omnichannel.instagram.outbound import send_instagram_text
 
-	# Instagram / WhatsApp pending connector contracts
+		return send_instagram_text(
+			conversation_name=conversation,
+			text=text,
+			client_nonce=client_nonce,
+		)
+
+	# WhatsApp pending connector contracts
 	frappe.throw(
 		_("Outbound messaging for {0} is not available until the connector API is confirmed").format(
 			conv.provider

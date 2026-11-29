@@ -57,6 +57,7 @@
       upload_library_badge: "Library",
       upload_selected_count: "Selected files",
       composer_placeholder: "Write a message…",
+      instagram_text_too_long: "Instagram messages cannot exceed 2000 characters",
       empty_list: "No conversations yet",
       empty_chat: "Select a conversation",
       customer: "Customer",
@@ -125,6 +126,7 @@
       upload_library_badge: "المكتبة",
       upload_selected_count: "الملفات المحددة",
       composer_placeholder: "اكتب رسالة…",
+      instagram_text_too_long: "رسائل إنستغرام لا يمكن أن تتجاوز 2000 حرف",
       empty_list: "لا توجد محادثات",
       empty_chat: "اختر محادثة",
       customer: "العميل",
@@ -1544,18 +1546,37 @@
     return next;
   }
 
+  function providerSupportsTextComposer(provider) {
+    return provider === "Facebook" || provider === "Instagram";
+  }
+
+  /** Instagram Graph API text cap; Facebook has no frontend length gate. */
+  const INSTAGRAM_TEXT_MAX_LEN = 2000;
+
+  function composerTextWithinLimit(text, provider) {
+    if (provider !== "Instagram") return true;
+    return (text || "").trim().length <= INSTAGRAM_TEXT_MAX_LEN;
+  }
+
   function composerCanCompose() {
-    return !!state.selected && state.selected.provider === "Facebook" && !state.sending;
+    return (
+      !!state.selected &&
+      providerSupportsTextComposer(state.selected.provider) &&
+      !state.sending
+    );
   }
 
   function composerCanSend() {
     const items = currentDraftItems();
     const hasAttachment = items.some(draftItemPending);
     const attachmentBlocked = items.some((item) => item && item.blockResend);
+    const draftText = (state.draft || "").trim();
+    const provider = state.selected && state.selected.provider;
     return (
       composerCanCompose() &&
       !attachmentBlocked &&
-      (hasAttachment || !!(state.draft || "").trim())
+      composerTextWithinLimit(draftText, provider) &&
+      (hasAttachment || !!draftText)
     );
   }
 
@@ -2105,11 +2126,17 @@
   async function sendMessage() {
     // Synchronous in-flight guard — second click cannot start another request.
     if (state.sending) return;
-    if (!state.selected || state.selected.provider !== "Facebook") return;
+    if (!state.selected || !providerSupportsTextComposer(state.selected.provider)) return;
     // Attachment selection uses attachment/combined send — never silently attach draft text here.
     if (currentDraftItems().some(draftItemPending)) return;
     const text = (state.draft || "").trim();
     if (!text) return;
+    // Instagram-only length gate (before nonce / in-flight) — Facebook unchanged.
+    if (!composerTextWithinLimit(text, state.selected.provider)) {
+      state.error = t("instagram_text_too_long");
+      render();
+      return;
+    }
 
     const conversationName = state.selected.name;
     const clientNonce = nonceForDraft(conversationName, text);
@@ -2672,6 +2699,12 @@
         oninput: (e) => {
           onDraftInput(e.target.value);
         },
+        onkeydown: (e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            sendComposer();
+          }
+        },
       });
       row.appendChild(ta);
       row.appendChild(
@@ -2685,7 +2718,7 @@
       );
       composer.appendChild(row);
       chat.appendChild(composer);
-      if (state.selected && state.selected.provider !== "Facebook") {
+      if (state.selected && !providerSupportsTextComposer(state.selected.provider)) {
         chat.appendChild(el("div", { className: "oc-empty", text: t("pending_channel") }));
       }
 

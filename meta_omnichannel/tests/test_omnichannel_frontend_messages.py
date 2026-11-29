@@ -322,14 +322,37 @@ class TestOpenConversationDoesNotCouplePanelToMessages(unittest.TestCase):
 class TestPendingChannelDoesNotHideFacebookMessages(unittest.TestCase):
 	def test_pending_placeholder_only_for_non_facebook(self):
 		js = PLAIN_JS.read_text(encoding="utf-8")
-		# Composer/pending gate is Facebook-only; messages still render for Facebook.
+		# Composer/pending gate allows Facebook + Instagram; other providers show pending.
 		self.assertIn(
-			'if (state.selected && state.selected.provider !== "Facebook")',
+			"function providerSupportsTextComposer(provider)",
+			js,
+		)
+		self.assertIn(
+			'if (state.selected && !providerSupportsTextComposer(state.selected.provider))',
 			js,
 		)
 		msg_idx = js.index('className: "oc-messages"')
 		pending_render_idx = js.index("t(\"pending_channel\")")
 		self.assertLess(msg_idx, pending_render_idx)
+
+	def test_instagram_uses_text_composer_without_attachments(self):
+		js = PLAIN_JS.read_text(encoding="utf-8")
+		self.assertIn("function providerSupportsTextComposer(provider)", js)
+		self.assertIn('return provider === "Facebook" || provider === "Instagram";', js)
+		self.assertIn(
+			"if (!state.selected || !providerSupportsTextComposer(state.selected.provider)) return;",
+			js,
+		)
+		self.assertIn('const isFacebook = !!(state.selected && state.selected.provider === "Facebook");', js)
+		self.assertIn("const INSTAGRAM_TEXT_MAX_LEN = 2000;", js)
+		self.assertIn("function composerTextWithinLimit(text, provider)", js)
+		self.assertIn('if (provider !== "Instagram") return true;', js)
+
+	def test_enter_sends_from_shared_composer(self):
+		js = PLAIN_JS.read_text(encoding="utf-8")
+		self.assertIn("onkeydown: (e) => {", js)
+		self.assertIn('if (e.key === "Enter" && !e.shiftKey)', js)
+		self.assertIn("sendComposer();", js)
 
 
 class TestSafeHttpsUrlContract(unittest.TestCase):
