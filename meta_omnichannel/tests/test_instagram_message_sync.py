@@ -298,7 +298,8 @@ class TestInstagramMessageSyncLoop(unittest.TestCase):
 
 		self.assertFalse(result["ok"])
 		self.assertTrue(result["partial"])
-		self.assertEqual(result["inserted"], 1)
+		self.assertEqual(result["inserted"], 0)
+		self.assertEqual(result["processed"], 0)
 		self.assertIn("write failed", result["error"])
 
 	def test_identity_mismatch_rejected(self):

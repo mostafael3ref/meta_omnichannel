@@ -163,6 +163,441 @@ def _resolve_instagram_direction(row: dict[str, Any]) -> str | None:
 	return None
 
 
+def _parse_history_idempotency_key(value: Any) -> tuple[str, str]:
+	"""Classify connector history correlation key.
+
+	Returns ``(kind, key)``:
+	- ``("absent", "")``: key not provided on this history item.
+	- ``("malformed", "")``: provided but violates 8-128 contract or type.
+	- ``("present", <exact>)``: exact key, unmodified.
+	"""
+	if value is None:
+		return "absent", ""
+	if not isinstance(value, str):
+		return "malformed", ""
+	# Preserve exact key: no strip/truncate/normalization.
+	if len(value) < 8 or len(value) > 128:
+		return "malformed", ""
+	return "present", value
+
+
+def _msg_get(row, key: str, default=None):
+	if row is None:
+		return default
+	if isinstance(row, dict):
+		return row.get(key, default)
+	return getattr(row, key, default)
+
+
+def _sent_reconciled_status(current: str) -> str:
+	"""Keep stronger confirmed states; otherwise promote to Sent."""
+	current = str(current or "")
+	if current in ("Delivered", "Read"):
+		return current
+	return "Sent"
+
+
+def _strongest_confirmed_status(*values: Any) -> str:
+	"""Return strongest confirmed status: Read > Delivered > Sent."""
+	rank = {"Sent": 1, "Delivered": 2, "Read": 3}
+	best = "Sent"
+	best_rank = 1
+	for value in values:
+		status = _sent_reconciled_status(str(value or ""))
+		score = rank.get(status, 1)
+		if score > best_rank:
+			best = status
+			best_rank = score
+	return best
+
+
+def _load_message_for_update_by_name(message_name: str):
+	"""Row lock one message by name; returns dict row or None."""
+	rows = frappe.db.sql(
+		"""
+		SELECT
+			name, conversation, channel, provider, direction, text_content,
+			external_message_id, delivery_status, sender_external_id, idempotency_key,
+			message_type, attachment_url, attachment_mime, sent_at
+		FROM `tabOmnichannel Message`
+		WHERE name = %(name)s
+		FOR UPDATE
+		""",
+		{"name": message_name},
+		as_dict=True,
+	)
+	if rows:
+		return rows[0]
+	return None
+
+
+def _load_message_for_update_by_external_id(external_id: str):
+	"""Row lock one message by external id; returns dict row or None."""
+	rows = frappe.db.sql(
+		"""
+		SELECT
+			name, conversation, channel, provider, direction, delivery_status, idempotency_key,
+			text_content, attachment_url, attachment_mime, message_type, sent_at
+		FROM `tabOmnichannel Message`
+		WHERE external_message_id = %(external_id)s
+		FOR UPDATE
+		""",
+		{"external_id": external_id},
+		as_dict=True,
+	)
+	if rows:
+		return rows[0]
+	return None
+
+
+def _rollback_reconcile_or_raise(savepoint: str | None) -> None:
+	"""Rollback reconcile mutations; raise if rollback itself fails."""
+	if savepoint:
+		frappe.db.rollback(save_point=savepoint)
+		return
+	frappe.db.rollback()
+
+
+def _move_message_attachments_to_reservation(*, owner_name: str, reservation_name: str) -> None:
+	"""Move child attachment rows and direct File links to canonical reservation."""
+	# Preserve direct File links even when there are no child attachment rows.
+	direct_files = frappe.db.sql(
+		"""
+		SELECT name
+		FROM `tabFile`
+		WHERE attached_to_doctype = 'Omnichannel Message'
+		  AND attached_to_name = %(owner)s
+		FOR UPDATE
+		""",
+		{"owner": owner_name},
+		as_dict=True,
+	)
+	for file_row in direct_files or []:
+		frappe.db.set_value(
+			"File",
+			file_row["name"],
+			{"attached_to_name": reservation_name},
+			update_modified=False,
+		)
+
+	attachments = frappe.db.sql(
+		"""
+		SELECT name
+		FROM `tabOmnichannel Message Attachment`
+		WHERE parent = %(owner)s
+		  AND parenttype = 'Omnichannel Message'
+		  AND parentfield = 'attachments'
+		ORDER BY idx ASC, name ASC
+		FOR UPDATE
+		""",
+		{"owner": owner_name},
+		as_dict=True,
+	)
+	if not attachments:
+		return
+	max_idx = frappe.db.sql(
+		"""
+		SELECT IFNULL(MAX(idx), 0) AS max_idx
+		FROM `tabOmnichannel Message Attachment`
+		WHERE parent = %(reservation)s
+		  AND parenttype = 'Omnichannel Message'
+		  AND parentfield = 'attachments'
+		""",
+		{"reservation": reservation_name},
+		as_dict=True,
+	)
+	next_idx = int((max_idx[0] or {}).get("max_idx") or 0)
+	for row in attachments:
+		next_idx += 1
+		file_id = frappe.db.get_value(
+			"Omnichannel Message Attachment", row["name"], "file"
+		)
+		if file_id:
+			file_meta = frappe.db.get_value(
+				"File",
+				file_id,
+				["name", "attached_to_doctype", "attached_to_name"],
+				as_dict=True,
+			)
+			if (
+				file_meta
+				and str(file_meta.attached_to_doctype or "") == "Omnichannel Message"
+				and str(file_meta.attached_to_name or "") == owner_name
+			):
+				frappe.db.set_value(
+					"File",
+					file_meta.name,
+					{"attached_to_name": reservation_name},
+					update_modified=False,
+				)
+		frappe.db.set_value(
+			"Omnichannel Message Attachment",
+			row["name"],
+			{
+				"parent": reservation_name,
+				"parenttype": "Omnichannel Message",
+				"parentfield": "attachments",
+				"idx": next_idx,
+			},
+			update_modified=False,
+		)
+
+
+def _external_owner_conflicts_with_reservation(*, owner, reservation, conv, channel_name, text: str) -> bool:
+	"""True when external owner cannot be safely reconciled to reservation."""
+	if not owner:
+		return False
+	owner_name = str(_msg_get(owner, "name") or "")
+	res_name = str(_msg_get(reservation, "name") or "")
+	if not owner_name or owner_name == res_name:
+		return False
+	if str(_msg_get(owner, "provider") or "") != PROVIDER:
+		return True
+	if str(_msg_get(owner, "conversation") or "") != str(conv.name):
+		return True
+	if str(_msg_get(owner, "channel") or "") != str(channel_name):
+		return True
+	if str(_msg_get(owner, "direction") or "") != "Outbound":
+		return True
+	owner_idem = str(_msg_get(owner, "idempotency_key") or "").strip()
+	res_idem = str(_msg_get(reservation, "idempotency_key") or "").strip()
+	if owner_idem and owner_idem != res_idem:
+		return True
+	if str(_msg_get(owner, "text_content") or "") != text:
+		return True
+	return False
+
+
+def _reconcile_outbound_reservation_from_history(
+	*,
+	account_id: str,
+	conv,
+	channel_name: str,
+	text: str,
+	raw_timestamp: Any,
+	external_id: str,
+	history_idempotency_key: str,
+) -> tuple[str, dict[str, str] | None]:
+	"""Adopt a verified outbound reservation using Connector history correlation.
+
+	Returns ``(decision, payload)`` where decision is one of:
+	- ``adopted``: reservation reconciled, payload is duplicate result.
+	- ``no_reservation``: no local reservation for the key; caller may continue.
+	- ``blocked``: contradictory correlation evidence; caller must not insert.
+	- ``retryable_failure``: temporary DB/reconcile failure; caller should skip.
+	"""
+	if not history_idempotency_key or not external_id:
+		return "no_reservation", None
+
+	reservation = frappe.db.get_value(
+		"Omnichannel Message",
+		{"idempotency_key": history_idempotency_key},
+		[
+			"name",
+			"conversation",
+			"channel",
+			"provider",
+			"direction",
+			"text_content",
+			"external_message_id",
+			"delivery_status",
+			"sender_external_id",
+			"idempotency_key",
+			"message_type",
+			"attachment_url",
+			"attachment_mime",
+			"sent_at",
+		],
+		as_dict=True,
+	)
+	if not reservation:
+		return "no_reservation", None
+
+	res_name = str(_msg_get(reservation, "name") or "")
+	if not res_name:
+		return "blocked", None
+	if str(_msg_get(reservation, "provider") or "") != PROVIDER:
+		return "blocked", None
+	if str(_msg_get(reservation, "direction") or "") != "Outbound":
+		return "blocked", None
+	if str(_msg_get(reservation, "conversation") or "") != str(conv.name):
+		return "blocked", None
+	if str(_msg_get(reservation, "channel") or "") != str(channel_name):
+		return "blocked", None
+	# Trusted routing check: reservation sender must match account_id when present.
+	res_sender = str(_msg_get(reservation, "sender_external_id") or "").strip()
+	if res_sender and res_sender != account_id:
+		return "blocked", None
+
+	res_text = str(_msg_get(reservation, "text_content") or "")
+	if res_text != text:
+		# Correlation evidence contradicts stored reservation payload; fail closed.
+		return "blocked", None
+
+	existing_ext = str(_msg_get(reservation, "external_message_id") or "").strip()
+	if existing_ext and existing_ext != external_id:
+		# Preserve existing reservation identity on contradictory external ids.
+		return "blocked", None
+
+	prefetched_owner = frappe.db.get_value(
+		"Omnichannel Message",
+		{"external_message_id": external_id},
+		[
+			"name",
+			"conversation",
+			"channel",
+			"provider",
+			"direction",
+			"delivery_status",
+			"idempotency_key",
+			"text_content",
+			"attachment_url",
+			"attachment_mime",
+			"message_type",
+			"sent_at",
+		],
+		as_dict=True,
+	)
+
+	savepoint = f"ig_hist_reconcile_{res_name[:24]}"
+	mutated = False
+	try:
+		frappe.db.savepoint(savepoint)
+	except Exception:
+		return "retryable_failure", None
+
+	try:
+		# Lock order: reservation (by name) then owner (by external id).
+		locked_res = _load_message_for_update_by_name(res_name)
+		if not locked_res:
+			return "retryable_failure", None
+		if str(_msg_get(locked_res, "idempotency_key") or "") != history_idempotency_key:
+			return "blocked", None
+		if str(_msg_get(locked_res, "provider") or "") != PROVIDER:
+			return "blocked", None
+		if str(_msg_get(locked_res, "direction") or "") != "Outbound":
+			return "blocked", None
+		if str(_msg_get(locked_res, "conversation") or "") != str(conv.name):
+			return "blocked", None
+		if str(_msg_get(locked_res, "channel") or "") != str(channel_name):
+			return "blocked", None
+		if str(_msg_get(locked_res, "text_content") or "") != text:
+			return "blocked", None
+		locked_sender = str(_msg_get(locked_res, "sender_external_id") or "").strip()
+		if locked_sender and locked_sender != account_id:
+			return "blocked", None
+		locked_existing_ext = str(_msg_get(locked_res, "external_message_id") or "").strip()
+		if locked_existing_ext and locked_existing_ext != external_id:
+			return "blocked", None
+
+		owner = _load_message_for_update_by_external_id(external_id)
+		if prefetched_owner and not owner:
+			# The row vanished or lock lookup failed after prefetch; avoid stale fallback.
+			return "retryable_failure", None
+		if _external_owner_conflicts_with_reservation(
+			owner=owner,
+			reservation=locked_res,
+			conv=conv,
+			channel_name=channel_name,
+			text=text,
+		):
+			return "blocked", None
+
+		owner_name = str(_msg_get(owner, "name") or "")
+		if owner_name and owner_name != res_name:
+			# Release unique ownership first while still in one transaction.
+			mutated = True
+			frappe.db.sql(
+				"""
+				UPDATE `tabOmnichannel Message`
+				SET external_message_id = NULL
+				WHERE name = %(owner_name)s
+				  AND external_message_id = %(external_id)s
+				""",
+				{"owner_name": owner_name, "external_id": external_id},
+			)
+
+		# Re-read owner row by name after release; if still holding external id, fail closed.
+		if owner_name and owner_name != res_name:
+			owner_after_release = _load_message_for_update_by_name(owner_name)
+			if str(_msg_get(owner_after_release, "external_message_id") or "").strip() == external_id:
+				_rollback_reconcile_or_raise(savepoint)
+				return "retryable_failure", None
+
+		# Promote to Sent for confirmed correlated history unless stronger already set.
+		next_status = _strongest_confirmed_status(
+			_msg_get(locked_res, "delivery_status"),
+			_msg_get(owner, "delivery_status"),
+		)
+		mutated = True
+		frappe.db.sql(
+			"""
+			UPDATE `tabOmnichannel Message`
+			SET external_message_id = %(external_id)s,
+				delivery_status = %(delivery_status)s,
+				error_summary = ''
+			WHERE name = %(name)s
+			  AND provider = %(provider)s
+			  AND direction = 'Outbound'
+			  AND conversation = %(conversation)s
+			  AND idempotency_key = %(idempotency_key)s
+			""",
+			{
+				"name": res_name,
+				"external_id": external_id,
+				"delivery_status": next_status,
+				"provider": PROVIDER,
+				"conversation": conv.name,
+				"idempotency_key": history_idempotency_key,
+			},
+		)
+		# Re-read to confirm the reservation now owns the external id.
+		refreshed = _load_message_for_update_by_name(res_name)
+		if not refreshed:
+			_rollback_reconcile_or_raise(savepoint)
+			return "retryable_failure", None
+		if str(_msg_get(refreshed, "external_message_id") or "").strip() != external_id:
+			_rollback_reconcile_or_raise(savepoint)
+			return "retryable_failure", None
+
+		# Early-echo duplicate row in same conversation: merge metadata + remove duplicate.
+		if owner and owner_name and owner_name != res_name:
+			merge_values = {}
+			if not str(_msg_get(refreshed, "attachment_url") or "").strip():
+				owner_url = str(_msg_get(owner, "attachment_url") or "").strip()
+				if owner_url:
+					merge_values["attachment_url"] = owner_url
+			if not str(_msg_get(refreshed, "attachment_mime") or "").strip():
+				owner_mime = str(_msg_get(owner, "attachment_mime") or "").strip()
+				if owner_mime:
+					merge_values["attachment_mime"] = owner_mime
+			if merge_values:
+				frappe.db.set_value(
+					"Omnichannel Message",
+					res_name,
+					merge_values,
+					update_modified=False,
+				)
+			_move_message_attachments_to_reservation(
+				owner_name=owner_name, reservation_name=res_name
+			)
+			# Canonical row remains reservation (holds idempotency fence).
+			mutated = True
+			frappe.delete_doc(
+				"Omnichannel Message",
+				owner_name,
+				ignore_permissions=True,
+			)
+
+		# Keep timestamps monotonic; repair null sent_at if history has a valid timestamp.
+		_maybe_repair_null_sent_at(res_name, _msg_get(refreshed, "sent_at"), raw_timestamp)
+		return "adopted", {"name": res_name, "status": "duplicate"}
+	except Exception:
+		if mutated:
+			_rollback_reconcile_or_raise(savepoint)
+		return "retryable_failure", None
+
+
 def _raw_instagram_message_timestamp(row: dict[str, Any]) -> Any:
 	"""Confirmed Instagram history field is ``timestamp``."""
 	value = row.get("timestamp")
@@ -358,6 +793,30 @@ def upsert_instagram_message_from_connector(
 	raw_timestamp = _raw_instagram_message_timestamp(row)
 	conversation = conv.name
 	channel = conv.channel
+
+	corr_kind, history_idempotency_key = _parse_history_idempotency_key(
+		row.get("idempotency_key")
+	)
+	if corr_kind == "malformed":
+		return None
+
+	# Outbound-only adoption path for correlated connector history rows.
+	if direction == "Outbound" and corr_kind == "present" and external_id:
+		reconcile_decision, reconciled = _reconcile_outbound_reservation_from_history(
+			account_id=account_id,
+			conv=conv,
+			channel_name=channel,
+			text=text,
+			raw_timestamp=raw_timestamp,
+			external_id=external_id,
+			history_idempotency_key=history_idempotency_key,
+		)
+		if reconcile_decision == "adopted":
+			return reconciled
+		if reconcile_decision == "blocked":
+			return None
+		if reconcile_decision == "retryable_failure":
+			raise RuntimeError("instagram history reconciliation failed")
 
 	if external_id:
 		existing = frappe.db.get_value(
@@ -661,7 +1120,7 @@ def sync_instagram_conversation_messages(
 					)
 				except Exception as exc:
 					partial = True
-					upsert_error = str(exc)
+					upsert_error = _safe_message_sync_error(exc)
 					break
 				if result is None:
 					skipped += 1
@@ -674,10 +1133,14 @@ def sync_instagram_conversation_messages(
 				break
 	except Exception as exc:
 		partial = True
-		upsert_error = str(exc)
+		upsert_error = _safe_message_sync_error(exc)
 
 	if upsert_error and not error:
 		error = upsert_error
+		# Upsert exception means persistence may have been fully rolled back by caller
+		# transaction ownership. Do not over-report inserted/duplicate as durable writes.
+		inserted = 0
+		duplicates = 0
 
 	processed = inserted + duplicates
 	pages = len(page_batches)

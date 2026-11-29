@@ -622,5 +622,778 @@ class TestInstagramLongMessageIdUpsert(unittest.TestCase):
 		bump.assert_not_called()
 
 
+class TestInstagramHistoryCorrelationReconciliation(unittest.TestCase):
+	@classmethod
+	def setUpClass(cls):
+		cls.frappe = _install_fake_frappe()
+		import meta_omnichannel.facebook_messenger.sync as fb_sync
+		import meta_omnichannel.instagram.sync as ig_sync
+		import meta_omnichannel.utils.datetimes as dt_mod
+
+		importlib.reload(dt_mod)
+		importlib.reload(fb_sync)
+		importlib.reload(ig_sync)
+		cls.ig = ig_sync
+
+	def setUp(self):
+		self.frappe.db.get_value.reset_mock(side_effect=True, return_value=True)
+		self.frappe.get_doc.reset_mock(side_effect=True, return_value=True)
+		self.frappe.db.set_value.reset_mock(side_effect=True, return_value=True)
+		self.frappe.db.sql.reset_mock(side_effect=True, return_value=())
+		self.frappe.db.rollback = MagicMock()
+		self.frappe.delete_doc.reset_mock(side_effect=True, return_value=True)
+		self.frappe.db.get_value.side_effect = None
+		self.frappe.db.get_value.return_value = None
+		doc = MagicMock()
+		doc.name = "MSG-NEW"
+		self.frappe.get_doc.return_value = doc
+
+	def _default_conv(self):
+		return _conv()
+
+	def _default_channel(self):
+		return _channel()
+
+	def _configure_reconcile_lookups(
+		self,
+		*,
+		reservation=None,
+		owner=None,
+		refreshed=None,
+		existing_same_conv=None,
+		elsewhere=None,
+		existing_fp=None,
+		conv=None,
+		channel=None,
+	):
+		conv = conv or self._default_conv()
+		channel = channel or self._default_channel()
+		state = {"res_reads": 0}
+
+		def _to_row(obj):
+			if obj is None:
+				return None
+			if isinstance(obj, dict):
+				return dict(obj)
+			if hasattr(obj, "__dict__"):
+				return dict(vars(obj))
+			return obj
+
+		def _get_value(doctype, *args, **kwargs):
+			filters = args[0] if args else kwargs.get("filters")
+			as_dict = kwargs.get("as_dict")
+			if doctype == "Omnichannel Conversation" and as_dict:
+				return conv
+			if doctype == "Omnichannel Channel" and as_dict:
+				return channel
+			if doctype == "Omnichannel Message":
+				if isinstance(filters, dict):
+					if "idempotency_key" in filters:
+						return reservation
+					if filters.get("external_message_id") and filters.get("conversation"):
+						return existing_same_conv
+					if filters.get("external_message_id"):
+						if as_dict:
+							return owner
+						return elsewhere
+					if "raw_payload_hash" in filters:
+						return existing_fp
+				if isinstance(filters, str):
+					return refreshed
+			return None
+
+		self.frappe.db.get_value.side_effect = _get_value
+
+		def _sql(query, values=None, as_dict=False, *args, **kwargs):
+			q = str(query or "")
+			params = values or {}
+			if "SELECT" in q and "FOR UPDATE" in q and as_dict:
+				if "WHERE name = %(name)s" in q:
+					name = params.get("name")
+					if reservation and name == getattr(reservation, "name", None):
+						# First lock-read validates reservation identity; later read confirms final state.
+						if state["res_reads"] == 0:
+							state["res_reads"] += 1
+							return [_to_row(reservation)]
+						return [_to_row(refreshed or reservation)]
+					if owner and name == getattr(owner, "name", None):
+						return [_to_row(owner)]
+					return []
+				if "WHERE external_message_id = %(external_id)s" in q and owner:
+					return [_to_row(owner)]
+			return ()
+
+		self.frappe.db.sql.side_effect = _sql
+
+	def test_confirmed_outbound_history_adopts_queued_reservation(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		refreshed = SimpleNamespace(
+			name="MSG-RES",
+			external_message_id="mid-1",
+			delivery_status="Sent",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res, refreshed=refreshed)
+		with patch.object(self.ig, "_increment_unread_count") as unread:
+			out = self.ig.upsert_instagram_message_from_connector(
+				account_id="IG_ACCT",
+				sender_id="IGSID_1",
+				row=_message_row(
+					direction="outbound",
+					text="hello",
+					message_id="mid-1",
+					idempotency_key="oc-ig:test",
+				),
+			)
+		self.assertEqual(out, {"name": "MSG-RES", "status": "duplicate"})
+		self.frappe.get_doc.assert_not_called()
+		unread.assert_not_called()
+
+	def test_confirmed_outbound_history_adopts_unknown_reservation(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Unknown",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		refreshed = SimpleNamespace(
+			name="MSG-RES",
+			external_message_id="mid-2",
+			delivery_status="Sent",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res, refreshed=refreshed)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-2",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertEqual(out, {"name": "MSG-RES", "status": "duplicate"})
+
+	def test_already_finalized_reservation_remains_one_row(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id="mid-3",
+			delivery_status="Sent",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		refreshed = SimpleNamespace(
+			name="MSG-RES",
+			external_message_id="mid-3",
+			delivery_status="Sent",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res, refreshed=refreshed)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-3",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertEqual(out, {"name": "MSG-RES", "status": "duplicate"})
+		self.frappe.delete_doc.assert_not_called()
+
+	def test_early_echo_then_confirmed_correlated_history_reconciles(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		owner = SimpleNamespace(
+			name="MSG-ECHO",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			idempotency_key=None,
+			text_content="hello",
+			attachment_url="https://cdn.example/e.png",
+			attachment_mime="image/png",
+			message_type="Image",
+		)
+		refreshed = SimpleNamespace(
+			name="MSG-RES",
+			external_message_id="mid-echo",
+			delivery_status="Sent",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(
+			reservation=res, owner=owner, refreshed=refreshed
+		)
+		with patch.object(
+			self.ig, "_move_message_attachments_to_reservation"
+		) as move_attachments:
+			out = self.ig.upsert_instagram_message_from_connector(
+				account_id="IG_ACCT",
+				sender_id="IGSID_1",
+				row=_message_row(
+					direction="outbound",
+					text="hello",
+					message_id="mid-echo",
+					idempotency_key="oc-ig:test",
+				),
+			)
+		self.assertEqual(out, {"name": "MSG-RES", "status": "duplicate"})
+		self.frappe.delete_doc.assert_called_once()
+		move_attachments.assert_called_once_with(
+			owner_name="MSG-ECHO", reservation_name="MSG-RES"
+		)
+		self.frappe.get_doc.assert_not_called()
+		sql_texts = [c.args[0] for c in self.frappe.db.sql.call_args_list if c.args]
+		clear_idx = next(
+			i for i, q in enumerate(sql_texts) if "SET external_message_id = NULL" in q
+		)
+		attach_idx = next(
+			i for i, q in enumerate(sql_texts) if "SET external_message_id = %(external_id)s" in q
+		)
+		self.assertLess(clear_idx, attach_idx)
+
+	def test_reconcile_preserves_strongest_delivery_status_from_owner(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		owner = SimpleNamespace(
+			name="MSG-ECHO",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			delivery_status="Read",
+			idempotency_key=None,
+			text_content="hello",
+			attachment_url="",
+			attachment_mime="",
+			message_type="Text",
+		)
+		refreshed = SimpleNamespace(
+			name="MSG-RES",
+			external_message_id="mid-echo-read",
+			delivery_status="Read",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(
+			reservation=res, owner=owner, refreshed=refreshed
+		)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-echo-read",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertEqual(out, {"name": "MSG-RES", "status": "duplicate"})
+		attach_updates = [
+			call
+			for call in self.frappe.db.sql.call_args_list
+			if call.args
+			and "SET external_message_id = %(external_id)s" in call.args[0]
+		]
+		self.assertTrue(attach_updates)
+		self.assertEqual(attach_updates[-1].args[1]["delivery_status"], "Read")
+
+	def test_repeated_history_sync_after_reconcile_stays_duplicate(self):
+		self._configure_reconcile_lookups(
+			reservation=None,
+			existing_same_conv=SimpleNamespace(name="MSG-RES", sent_at=None),
+		)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-repeated",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertEqual(out["status"], "duplicate")
+		self.frappe.get_doc.assert_not_called()
+
+	def test_native_outbound_history_without_correlation_key_preserved(self):
+		self._configure_reconcile_lookups(reservation=None)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(direction="outbound", text="hello", message_id="mid-native"),
+		)
+		self.assertEqual(out["status"], "inserted")
+		self.frappe.get_doc.assert_called_once()
+
+	def test_malformed_correlation_key_falls_back_to_native_insert(self):
+		self._configure_reconcile_lookups(reservation=None)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-bad-key",
+				idempotency_key="bad",
+			),
+		)
+		self.assertIsNone(out)
+
+	def test_valid_key_without_local_reservation_keeps_legit_native_row(self):
+		self._configure_reconcile_lookups(reservation=None)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-native-key",
+				idempotency_key="oc-ig:not-found",
+			),
+		)
+		self.assertEqual(out["status"], "inserted")
+
+	def test_correlation_key_exactly_128_chars_accepted_unmodified(self):
+		exact_key = "k" * 128
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key=exact_key,
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		refreshed = SimpleNamespace(
+			name="MSG-RES",
+			external_message_id="mid-128",
+			delivery_status="Sent",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res, refreshed=refreshed)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-128",
+				idempotency_key=exact_key,
+			),
+		)
+		self.assertEqual(out, {"name": "MSG-RES", "status": "duplicate"})
+
+	def test_reconcile_failure_rolls_back_and_not_counted_success(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		owner = SimpleNamespace(
+			name="MSG-ECHO",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			idempotency_key=None,
+			text_content="hello",
+			attachment_url="https://cdn.example/e.png",
+			attachment_mime="image/png",
+			message_type="Image",
+		)
+		refreshed = SimpleNamespace(
+			name="MSG-RES",
+			external_message_id="mid-rollback",
+			delivery_status="Sent",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res, owner=owner, refreshed=refreshed)
+		self.frappe.delete_doc.side_effect = RuntimeError("cannot delete")
+		with self.assertRaises(RuntimeError):
+			self.ig.upsert_instagram_message_from_connector(
+				account_id="IG_ACCT",
+				sender_id="IGSID_1",
+				row=_message_row(
+					direction="outbound",
+					text="hello",
+					message_id="mid-rollback",
+					idempotency_key="oc-ig:test",
+				),
+			)
+		self.frappe.db.rollback.assert_called()
+
+	def test_reconcile_rollback_failure_propagates(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		owner = SimpleNamespace(
+			name="MSG-ECHO",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			idempotency_key=None,
+			text_content="hello",
+			attachment_url="https://cdn.example/e.png",
+			attachment_mime="image/png",
+			message_type="Image",
+		)
+		refreshed = SimpleNamespace(
+			name="MSG-RES",
+			external_message_id="mid-rollback-hard-fail",
+			delivery_status="Sent",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res, owner=owner, refreshed=refreshed)
+		self.frappe.delete_doc.side_effect = RuntimeError("cannot delete")
+		self.frappe.db.rollback.side_effect = RuntimeError("rollback failed")
+		with self.assertRaises(RuntimeError):
+			self.ig.upsert_instagram_message_from_connector(
+				account_id="IG_ACCT",
+				sender_id="IGSID_1",
+				row=_message_row(
+					direction="outbound",
+					text="hello",
+					message_id="mid-rollback-hard-fail",
+					idempotency_key="oc-ig:test",
+				),
+			)
+
+	def test_inbound_history_never_adopts_outbound_reservation(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="inbound",
+				text="hello",
+				message_id="mid-inbound",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertEqual(out["status"], "inserted")
+
+	def test_cross_conversation_key_conflict_not_adopted(self):
+		res = SimpleNamespace(
+			name="MSG-OTHER-CONV",
+			conversation="CONV-OTHER",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-cross-conv",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertIsNone(out)
+
+	def test_cross_provider_key_conflict_not_adopted(self):
+		res = SimpleNamespace(
+			name="MSG-FB",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Facebook",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-cross-provider",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertIsNone(out)
+
+	def test_mismatched_text_correlation_fails_closed(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="different-text",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-text-conflict",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertIsNone(out)
+		self.frappe.get_doc.assert_not_called()
+
+	def test_mismatched_existing_external_id_fails_closed(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id="mid-old",
+			delivery_status="Sent",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		self._configure_reconcile_lookups(reservation=res)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-new",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertIsNone(out)
+		self.frappe.get_doc.assert_not_called()
+
+	def test_external_id_owned_by_inbound_message_not_stolen(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		owner = SimpleNamespace(
+			name="MSG-INBOUND",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Inbound",
+			idempotency_key=None,
+			text_content="hello",
+			attachment_url="",
+			attachment_mime="",
+			message_type="Text",
+		)
+		self._configure_reconcile_lookups(reservation=res, owner=owner)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-owned-inbound",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertIsNone(out)
+		self.frappe.get_doc.assert_not_called()
+
+	def test_cross_conversation_external_id_collision_not_stolen(self):
+		res = SimpleNamespace(
+			name="MSG-RES",
+			conversation="CONV-IG",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			text_content="hello",
+			external_message_id=None,
+			delivery_status="Queued",
+			sender_external_id="IG_ACCT",
+			idempotency_key="oc-ig:test",
+			attachment_url="",
+			attachment_mime="",
+			sent_at=None,
+		)
+		owner = SimpleNamespace(
+			name="MSG-OTHER",
+			conversation="CONV-OTHER",
+			channel="CH-IG",
+			provider="Instagram",
+			direction="Outbound",
+			idempotency_key=None,
+			text_content="hello",
+			attachment_url="",
+			attachment_mime="",
+			message_type="Text",
+		)
+		self._configure_reconcile_lookups(reservation=res, owner=owner)
+		out = self.ig.upsert_instagram_message_from_connector(
+			account_id="IG_ACCT",
+			sender_id="IGSID_1",
+			row=_message_row(
+				direction="outbound",
+				text="hello",
+				message_id="mid-cross-owner",
+				idempotency_key="oc-ig:test",
+			),
+		)
+		self.assertIsNone(out)
+		self.frappe.get_doc.assert_not_called()
+
+
 if __name__ == "__main__":
 	unittest.main()
