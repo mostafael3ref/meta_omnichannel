@@ -9,6 +9,18 @@ meta_omnichannel.open_inbox = function () {
 (function (ns) {
 	"use strict";
 
+	// Idempotent init: safe if app_include and frappe.require both execute the bundle.
+	var HELPERS_VERSION = 1;
+	if (
+		ns.__helpers_version__ === HELPERS_VERSION &&
+		typeof ns.interpretPrepareResponse === "function" &&
+		typeof ns.isPrepareInFlight === "function" &&
+		typeof ns.setPrepareInFlight === "function" &&
+		typeof ns.isApprovedMetaLoginUrl === "function"
+	) {
+		return;
+	}
+
 	// Keep host allowlist + path rules in sync with
 	// meta_omnichannel.facebook_messenger.oauth.is_approved_meta_login_url
 	var APPROVED_META_LOGIN_HOSTS = {
@@ -150,4 +162,6 @@ meta_omnichannel.open_inbox = function () {
 			page_connection_status: payload.page_connection_status || "not_connected",
 		};
 	};
+
+	ns.__helpers_version__ = HELPERS_VERSION;
 })(meta_omnichannel.facebook_oauth);

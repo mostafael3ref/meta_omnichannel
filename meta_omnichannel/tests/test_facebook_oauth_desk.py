@@ -165,9 +165,21 @@ class TestDeskSourceContracts(unittest.TestCase):
 		self.assertIn("isPrepareInFlight", src)
 		self.assertIn("interpretPrepareResponse", src)
 		self.assertIn("window.location.assign", src)
+		self.assertIn("omnichannel_desk.bundle.js", src)
+		self.assertIn("ensureFacebookOAuthHelpers", src)
+		self.assertIn("frappe.require", src)
 		self.assertNotRegex(src, r"https?://connect\.")
 		self.assertNotIn("/api/auth/facebook/prepare", src)
 		self.assertNotIn("X-API-Key", src)
+		self.assertNotIn("/assets/meta_omnichannel/js/omnichannel_desk.js", src)
+
+	def test_hooks_register_versioned_desk_bundle(self):
+		hooks = (ROOT / "hooks.py").read_text(encoding="utf-8")
+		self.assertIn('app_include_js = "omnichannel_desk.bundle.js"', hooks)
+		self.assertNotIn(
+			'app_include_js = "/assets/meta_omnichannel/js/omnichannel_desk.js"',
+			hooks,
+		)
 
 	def test_return_html_distinguishes_auth_from_page_and_escapes(self):
 		src = RETURN_HTML.read_text(encoding="utf-8")

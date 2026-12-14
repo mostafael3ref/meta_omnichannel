@@ -12,7 +12,9 @@ app_license = "mit"
 required_apps = ["crm"]
 
 app_include_css = "/assets/meta_omnichannel/css/omnichannel_desk.css"
-app_include_js = "/assets/meta_omnichannel/js/omnichannel_desk.js"
+# Content-hashed via bench build (assets.json). Do not use the unversioned
+# /assets/meta_omnichannel/js/omnichannel_desk.js URL for Desk includes.
+app_include_js = "omnichannel_desk.bundle.js"
 
 after_install = "meta_omnichannel.install.after_install"
 after_migrate = "meta_omnichannel.install.after_migrate"
