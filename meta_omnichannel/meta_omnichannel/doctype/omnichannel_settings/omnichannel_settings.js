@@ -33,15 +33,53 @@ frappe.ui.form.on("Omnichannel Settings", {
 		});
 
 		frm.add_custom_button(__("Connect Meta Account"), () => {
+			const oauth = meta_omnichannel.facebook_oauth;
+			if (!oauth) {
+				frappe.msgprint({
+					title: __("Facebook Authorization"),
+					indicator: "red",
+					message: __("Facebook OAuth Desk helpers are not loaded."),
+				});
+				return;
+			}
+			if (oauth.isPrepareInFlight()) {
+				frappe.show_alert({
+					message: __("Facebook authorization prepare is already in progress."),
+					indicator: "orange",
+				});
+				return;
+			}
+
+			oauth.setPrepareInFlight(true);
 			frappe.call({
 				method: "meta_omnichannel.onboarding.service.begin_meta_connect",
 				freeze: true,
+				freeze_message: __("Preparing Facebook authorization..."),
 				callback(r) {
-					const msg = (r && r.message && r.message.message) || __("Onboarding pending");
+					oauth.setPrepareInFlight(false);
+					const payload = (r && r.message) || {};
+					// Never surface secrets if a future payload includes them.
+					if (payload.api_key || payload.connector_api_key) {
+						delete payload.api_key;
+						delete payload.connector_api_key;
+					}
+					const decision = oauth.interpretPrepareResponse(payload);
 					frappe.msgprint({
-						title: __("Meta Onboarding"),
-						indicator: "orange",
-						message: msg,
+						title: decision.title,
+						indicator: decision.indicator,
+						message: frappe.utils.escape_html(decision.message),
+					});
+					if (decision.navigate && decision.login_url) {
+						// Full navigation so Meta redirect can return to this site.
+						window.location.assign(decision.login_url);
+					}
+				},
+				error() {
+					oauth.setPrepareInFlight(false);
+					frappe.msgprint({
+						title: __("Facebook Authorization"),
+						indicator: "red",
+						message: __("Could not prepare Facebook authorization."),
 					});
 				},
 			});

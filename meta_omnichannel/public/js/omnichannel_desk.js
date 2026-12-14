@@ -1,6 +1,153 @@
-// Desk shortcut: open Unified Inbox
+// Desk helpers for Omnichannel (inbox shortcut + Facebook OAuth prepare UX)
 frappe.provide("meta_omnichannel");
+frappe.provide("meta_omnichannel.facebook_oauth");
 
 meta_omnichannel.open_inbox = function () {
 	window.open("/omnichannel", "_blank");
 };
+
+(function (ns) {
+	"use strict";
+
+	// Keep host allowlist + path rules in sync with
+	// meta_omnichannel.facebook_messenger.oauth.is_approved_meta_login_url
+	var APPROVED_META_LOGIN_HOSTS = {
+		"www.facebook.com": true,
+		"facebook.com": true,
+		"m.facebook.com": true,
+		"mbasic.facebook.com": true,
+	};
+	// Confirmed Connector format: /v26.0/dialog/oauth (version optional for Graph bumps).
+	var META_OAUTH_DIALOG_PATH = /^(\/v\d+(?:\.\d+)?)?\/dialog\/oauth\/?$/i;
+	var FLOW_MODE_ERPNEXT_RETURN = "erpnext_return";
+
+	var prepareInFlight = false;
+
+	ns.isApprovedMetaLoginUrl = function (url) {
+		if (!url || typeof url !== "string") {
+			return false;
+		}
+		var text = url.trim();
+		if (!text || text.length > 2048) {
+			return false;
+		}
+		var parsed;
+		try {
+			parsed = new URL(text);
+		} catch (e) {
+			return false;
+		}
+		if ((parsed.protocol || "").toLowerCase() !== "https:") {
+			return false;
+		}
+		if (parsed.username || parsed.password) {
+			return false;
+		}
+		var host = (parsed.hostname || "").toLowerCase().replace(/\.$/, "");
+		if (!APPROVED_META_LOGIN_HOSTS[host]) {
+			return false;
+		}
+		var path = parsed.pathname || "";
+		return META_OAUTH_DIALOG_PATH.test(path);
+	};
+
+	ns.shouldNavigateToLogin = function (payload) {
+		if (!payload || typeof payload !== "object") {
+			return false;
+		}
+		if (payload.erpnext_return_ready !== true) {
+			return false;
+		}
+		if (payload.ok !== true) {
+			return false;
+		}
+		var flow = String(payload.flow_mode || "")
+			.trim()
+			.toLowerCase();
+		// Exact match only — missing/unknown/legacy must not navigate.
+		if (flow !== FLOW_MODE_ERPNEXT_RETURN) {
+			return false;
+		}
+		return ns.isApprovedMetaLoginUrl(payload.login_url);
+	};
+
+	ns.isPrepareInFlight = function () {
+		return prepareInFlight === true;
+	};
+
+	ns.setPrepareInFlight = function (value) {
+		prepareInFlight = value === true;
+	};
+
+	/**
+	 * Handle begin_meta_connect response. Returns a decision object for tests:
+	 * { navigate: bool, login_url: string|null, indicator, title, message }
+	 */
+	ns.interpretPrepareResponse = function (payload) {
+		payload = payload || {};
+		var message =
+			payload.message ||
+			payload.error ||
+			__("Facebook authorization prepare finished");
+		var flow = String(payload.flow_mode || "")
+			.trim()
+			.toLowerCase();
+
+		if (
+			payload.erpnext_return_ready !== true ||
+			payload.ok !== true ||
+			flow !== FLOW_MODE_ERPNEXT_RETURN
+		) {
+			var title = __("Facebook Authorization");
+			if (flow === "legacy" || payload.error_code === "legacy_flow_mode") {
+				title = __("ERPNext Return Not Enabled");
+				message =
+					payload.error ||
+					__(
+						"Facebook OAuth is running in legacy mode. Enable erpnext_return on the Connector and register this site's return URL before connecting from ERPNext."
+					);
+			} else if (flow && flow !== FLOW_MODE_ERPNEXT_RETURN) {
+				title = __("ERPNext Return Not Enabled");
+				message =
+					payload.error ||
+					__(
+						"Unsupported Facebook OAuth flow mode. ERPNext return requires flow_mode=erpnext_return."
+					);
+			}
+			return {
+				navigate: false,
+				login_url: null,
+				indicator: "orange",
+				title: title,
+				message: message,
+				page_connection_status: payload.page_connection_status || "not_connected",
+			};
+		}
+
+		if (!ns.isApprovedMetaLoginUrl(payload.login_url)) {
+			return {
+				navigate: false,
+				login_url: null,
+				indicator: "red",
+				title: __("Facebook Authorization"),
+				message: __(
+					"The Connector returned an invalid Facebook login URL. Navigation was blocked."
+				),
+				page_connection_status: payload.page_connection_status || "not_connected",
+			};
+		}
+
+		return {
+			navigate: true,
+			login_url: String(payload.login_url).trim(),
+			indicator: "green",
+			title: __("Facebook Authorization"),
+			message:
+				payload.message ||
+				__(
+					"Continue in Facebook to authorize. You will return to this site afterward. A Facebook Page is not connected in this step."
+				),
+			page_connection_status: payload.page_connection_status || "not_connected",
+		};
+	};
+})(meta_omnichannel.facebook_oauth);

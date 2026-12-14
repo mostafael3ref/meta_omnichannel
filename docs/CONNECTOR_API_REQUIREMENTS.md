@@ -52,14 +52,38 @@ History: each batch chronological; offset `0` = newest batch.
 - Delivery status webhooks
 - 24-hour window metadata
 
-### Onboarding / OAuth
+### Onboarding / OAuth (Facebook Phase 3.1 — confirmed)
 
-Suggested (not confirmed):
+Auth: `X-API-Key` (server-side). Base URL must not duplicate `/api`.
 
-- `POST /api/meta/oauth/start` → `{ authorize_url, state }`
-- `GET/POST /api/meta/oauth/callback`
-- `GET /api/meta/assets`
-- `POST /api/meta/assets/link`
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/api/auth/facebook/prepare` | Start Facebook OAuth session |
+| GET | `/api/auth/facebook/authorization?session_id=` | **Authoritative** session status (authorization ≠ page connection) |
+
+#### Prepare (`POST /api/auth/facebook/prepare`)
+
+- **Request body:** empty / unused (ERPNext sends `{}`). Do **not** send `flow_mode` or `return_url`.
+- **`flow_mode`:** determined by the Connector (global feature flag + registered tenant config).
+- **Return URL:** registered on the Connector tenant (not passed per request).
+- **OAuth session TTL:** `expires_in` seconds; confirmed default/max **600**.
+- **Success response fields:** `tenant_id`, `login_url`, `expires_in`, `session_id`, `flow_mode`, `provider`, `page_connection_status`.
+- **Login URL field name:** `login_url` (not `authorize_url` / `authorization_url`).
+- ERPNext maps Connector `login_url` → response `login_url`, and may expose compatibility alias `authorize_url` = same value.
+- ERPNext treats return flow as ready only when `flow_mode` is `erpnext_return` (not `legacy`).
+
+#### Authorization status (`GET /api/auth/facebook/authorization`)
+
+- Query: `session_id`
+- Authoritative for pending / authorized / cancelled / expired / failed
+- Browser return query hints are untrusted: `provider`, `session_id`, `status`, `reason` (optional), `page_connection_status`
+
+ERPNext browser return path: `/omnichannel/facebook/oauth/return`.
+
+Page discovery / link (not in Phase 3.1):
+
+- `GET /api/meta/assets` (pending)
+- `POST /api/meta/assets/link` (pending)
 
 ### Incremental sync (recommended)
 

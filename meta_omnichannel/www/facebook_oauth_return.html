@@ -1,0 +1,98 @@
+{% extends "templates/web.html" %}
+
+{% block title %}{{ _("Facebook Authorization") }}{% endblock %}
+
+{% block page_content %}
+{% set r = result or {} %}
+{% set status = (r.status or "failed") | e %}
+{% set page_status = (r.page_connection_status or "not_connected") | e %}
+{% set alert_kind = "success" if r.ok else ("warning" if status in ("pending", "expired") else "danger") %}
+
+<div class="facebook-oauth-return" style="max-width: 42rem; margin: 2rem auto; padding: 0 1rem;">
+  <h1>{{ _("Facebook Authorization") }}</h1>
+  <p class="text-muted">
+    {{ _("This page shows Facebook user authorization for this ERPNext site.") }}
+    {{ _("It does not connect a Facebook Page or activate messaging.") }}
+  </p>
+
+  <div class="alert alert-{{ alert_kind }}" role="status">
+    <p><strong>{{ _("Authorization status") }}:</strong> {{ status }}</p>
+    {% if r.message %}
+    <p>{{ r.message | e }}</p>
+    {% elif r.error %}
+    <p>{{ r.error | e }}</p>
+    {% endif %}
+    {% if status == "pending" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Authorization is still pending. Sessions expire after about 10 minutes. Use Check status again if you just finished Meta login.") }}
+    </p>
+    {% elif status == "expired" or r.error_code == "session_not_bound" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("This OAuth session is no longer valid. Start Connect Meta Account again from Omnichannel Settings.") }}
+    </p>
+    {% elif status == "cancelled" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Authorization was cancelled in Meta. You can try again from Omnichannel Settings.") }}
+    </p>
+    {% elif status == "failed" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Authorization failed. Review the error details below, then retry from Omnichannel Settings.") }}
+    </p>
+    {% elif status == "authorized" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Facebook user authorization succeeded. A Facebook Page is still not connected.") }}
+    </p>
+    {% endif %}
+  </div>
+
+  <h2 style="font-size: 1.1rem;">{{ _("What this means") }}</h2>
+  <dl>
+    <dt>{{ _("Facebook user authorization complete") }}</dt>
+    <dd>{{ _("Yes") if r.authorization_complete else _("No") }}</dd>
+
+    <dt>{{ _("Commercial onboarding ready") }}</dt>
+    <dd>{{ _("Yes") if r.commercial_onboarding_ready else _("No") }}</dd>
+
+    <dt>{{ _("Facebook Page connection") }}</dt>
+    <dd>
+      <code>{{ page_status }}</code>
+      {% if page_status == "not_connected" %}
+      — {{ _("Not a connected messaging channel (Phase 3.1)") }}
+      {% endif %}
+    </dd>
+
+    {% if r.granted_permissions %}
+    <dt>{{ _("Granted permissions") }}</dt>
+    <dd>{% for p in r.granted_permissions %}{{ p | e }}{% if not loop.last %}, {% endif %}{% endfor %}</dd>
+    {% endif %}
+
+    {% if r.missing_required_permissions %}
+    <dt>{{ _("Missing required permissions") }}</dt>
+    <dd>{% for p in r.missing_required_permissions %}{{ p | e }}{% if not loop.last %}, {% endif %}{% endfor %}</dd>
+    {% endif %}
+
+    {% if r.missing_onboarding_permissions %}
+    <dt>{{ _("Missing onboarding permissions") }}</dt>
+    <dd>{% for p in r.missing_onboarding_permissions %}{{ p | e }}{% if not loop.last %}, {% endif %}{% endfor %}</dd>
+    {% endif %}
+
+    {% if r.error_code %}
+    <dt>{{ _("Error code") }}</dt>
+    <dd><code>{{ r.error_code | e }}</code></dd>
+    {% endif %}
+
+    {% if r.flow_mode %}
+    <dt>{{ _("Flow mode") }}</dt>
+    <dd><code>{{ r.flow_mode | e }}</code></dd>
+    {% endif %}
+  </dl>
+
+  <p>
+    <a class="btn btn-primary btn-sm" href="{{ settings_route | e }}">{{ _("Omnichannel Settings") }}</a>
+    {% if status == "pending" %}
+    <a class="btn btn-default btn-sm" href="{{ refresh_url | e }}">{{ _("Check status again") }}</a>
+    {% endif %}
+    <a class="btn btn-default btn-sm" href="{{ inbox_route | e }}">{{ _("Open Inbox") }}</a>
+  </p>
+</div>
+{% endblock %}
