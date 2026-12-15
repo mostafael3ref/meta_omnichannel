@@ -238,7 +238,7 @@ frappe.provide("meta_omnichannel.settings_form");
 					indicator: "red",
 					message: timedOut
 						? __(
-								"Facebook OAuth Desk helpers timed out while loading. Click Connect Meta Account again to retry. If this continues, rebuild meta_omnichannel assets (bench build --app meta_omnichannel)."
+								"Facebook OAuth Desk helpers timed out while loading. Click Connect Facebook again to retry. If this continues, rebuild meta_omnichannel assets (bench build --app meta_omnichannel)."
 						  )
 						: __(
 								"Facebook OAuth Desk helpers could not be loaded. Hard-reload Desk, then try again. If this continues, rebuild meta_omnichannel assets (bench build --app meta_omnichannel)."
@@ -255,6 +255,14 @@ frappe.provide("meta_omnichannel.settings_form");
 					activeConnectToken = null;
 				}
 			});
+	};
+
+	sf.showConnectionComingSoon = function (channelLabel) {
+		frappe.msgprint({
+			title: __(channelLabel),
+			indicator: "blue",
+			message: __("Connection setup coming soon."),
+		});
 	};
 })(meta_omnichannel.settings_form);
 
@@ -293,9 +301,31 @@ frappe.ui.form.on("Omnichannel Settings", {
 			});
 		});
 
-		frm.add_custom_button(__("Connect Meta Account"), () => {
-			meta_omnichannel.settings_form.runConnectMetaAccount();
-		});
+		const connect_group = __("Connect");
+
+		frm.add_custom_button(
+			__("Connect Facebook"),
+			() => {
+				meta_omnichannel.settings_form.runConnectMetaAccount();
+			},
+			connect_group
+		);
+
+		frm.add_custom_button(
+			__("Connect Instagram"),
+			() => {
+				meta_omnichannel.settings_form.showConnectionComingSoon("Connect Instagram");
+			},
+			connect_group
+		);
+
+		frm.add_custom_button(
+			__("Connect WhatsApp"),
+			() => {
+				meta_omnichannel.settings_form.showConnectionComingSoon("Connect WhatsApp");
+			},
+			connect_group
+		);
 
 		frm.add_custom_button(__("Rotate Inbound Notification Secret"), () => {
 			frappe.confirm(

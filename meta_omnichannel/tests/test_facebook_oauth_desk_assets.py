@@ -858,6 +858,37 @@ class TestFacebookOAuthDeskAssetSourceContracts(unittest.TestCase):
 		self.assertIn("begin_meta_connect", src)
 		self.assertNotIn("/assets/meta_omnichannel/js/omnichannel_desk.js", src)
 
+	def test_settings_registers_three_connect_buttons(self):
+		src = SETTINGS_JS.read_text(encoding="utf-8")
+		self.assertIn('__("Connect Facebook")', src)
+		self.assertIn('__("Connect Instagram")', src)
+		self.assertIn('__("Connect WhatsApp")', src)
+		self.assertIn('__("Connect")', src)
+		self.assertNotIn('__("Connect Meta Account")', src)
+		# Facebook alone reuses the existing OAuth entrypoint.
+		self.assertIn(
+			'__("Connect Facebook"),\n\t\t\t() => {\n\t\t\t\tmeta_omnichannel.settings_form.runConnectMetaAccount();',
+			src,
+		)
+		self.assertIn("showConnectionComingSoon", src)
+		self.assertIn("Connection setup coming soon.", src)
+		# Placeholders must not start Facebook OAuth / Connector prepare.
+		instagram_block = src.split('__("Connect Instagram")', 1)[1].split(
+			'__("Connect WhatsApp")', 1
+		)[0]
+		whatsapp_block = src.split('__("Connect WhatsApp")', 1)[1].split(
+			'__("Rotate Inbound Notification Secret")', 1
+		)[0]
+		self.assertNotIn("runConnectMetaAccount", instagram_block)
+		self.assertNotIn("begin_meta_connect", instagram_block)
+		self.assertNotIn("runConnectMetaAccount", whatsapp_block)
+		self.assertNotIn("begin_meta_connect", whatsapp_block)
+		# Preserve existing admin actions.
+		self.assertIn('__("Open Inbox")', src)
+		self.assertIn('__("Test Connection")', src)
+		self.assertIn('__("Rotate Inbound Notification Secret")', src)
+		self.assertIn("Omnichannel Administrator", src)
+
 	def test_desk_helpers_are_idempotent(self):
 		src = DESK_JS.read_text(encoding="utf-8")
 		self.assertIn("__helpers_version__", src)
