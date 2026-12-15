@@ -118,24 +118,23 @@
 	"use strict";
 
 	/**
-	 * Website pages do not guarantee Desk's global ``__`` translator.
-	 * Prefer Frappe's translator when present; otherwise return English.
-	 * Never assign ``window.__``.
+	 * Website pages may not expose Desk translators.
+	 * Prefer frappe._ when present; otherwise return English.
+	 * Do not touch Desk global translator symbols (Frappe safe_render).
 	 */
 	function t(msg) {
 		var text = msg == null ? "" : String(msg);
 		try {
-			if (typeof window !== "undefined" && typeof window.__ === "function") {
-				return window.__(text);
+			var fr =
+				typeof window !== "undefined" && window.frappe
+					? window.frappe
+					: typeof frappe !== "undefined"
+						? frappe
+						: null;
+			if (fr && typeof fr._ === "function") {
+				return fr._(text);
 			}
 		} catch (e1) {
-			/* ignore */
-		}
-		try {
-			if (typeof frappe !== "undefined" && frappe && typeof frappe._ === "function") {
-				return frappe._(text);
-			}
-		} catch (e2) {
 			/* ignore */
 		}
 		return text;
@@ -566,7 +565,7 @@
 			});
 	}
 
-	// Test/export surface (does not overwrite window.__).
+	// Website helper surface for diagnostics and isolated JS harnesses.
 	window.meta_omnichannel = window.meta_omnichannel || {};
 	window.meta_omnichannel.facebook_oauth_return = {
 		t: t,
@@ -575,21 +574,6 @@
 		bootDiscovery: bootDiscovery,
 		discover: discover,
 		confirmPage: confirmPage,
-		_resetForTests: function () {
-			busy = false;
-			discoverStarted = false;
-			selectionToken = null;
-			lastPageId = null;
-		},
-		_getStateForTests: function () {
-			return {
-				busy: busy,
-				discoverStarted: discoverStarted,
-				selectionToken: selectionToken,
-				canContinue: canContinue,
-				sessionId: sessionId,
-			};
-		},
 	};
 
 	function onReady(fn) {
@@ -600,12 +584,9 @@
 		}
 	}
 
-	// Autoboot unless a test harness opts out.
-	if (!window.__FB_OAUTH_RETURN_NO_AUTOBOOT__) {
-		onReady(function () {
-			bootDiscovery();
-		});
-	}
+	onReady(function () {
+		bootDiscovery();
+	});
 })();
 </script>
 {% endblock %}

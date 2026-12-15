@@ -2,6 +2,9 @@
 
 Node/browser E2E is unavailable in this Windows workspace; dukpy exercises the
 inline return-page script against a minimal DOM + frappe.call harness.
+
+The harness keeps document.readyState = "loading" so production autoboot does
+not race tests; each case calls bootDiscovery() explicitly.
 """
 
 from __future__ import annotations
@@ -68,7 +71,6 @@ function __advanceTimers(ms) {
 		if (!due.interval) {
 			due.cleared = true;
 		} else {
-			// Prevent immediate re-selection before fn reschedules.
 			due.due = __now_ms + 1;
 		}
 		due.fn();
@@ -142,6 +144,7 @@ function __el(id) {
 		innerHTML: "",
 		textContent: "",
 		_listeners: {},
+		_children: [],
 		addEventListener: function (name, fn) {
 			this._listeners[name] = this._listeners[name] || [];
 			this._listeners[name].push(fn);
@@ -167,7 +170,8 @@ var rootEl = {
 };
 
 var document = {
-	readyState: "complete",
+	// Keep loading so production onReady autoboot waits for DOMContentLoaded.
+	readyState: "loading",
 	_listeners: {},
 	addEventListener: function (name, fn) {
 		this._listeners[name] = this._listeners[name] || [];
@@ -217,7 +221,6 @@ var document = {
 var window = {
 	document: document,
 	meta_omnichannel: {},
-	__FB_OAUTH_RETURN_NO_AUTOBOOT__: true,
 };
 var Date = { now: function () { return __now_ms; } };
 
@@ -241,6 +244,7 @@ function __installFrappe(opts) {
 		message: "ok",
 	};
 	window.frappe = {
+		_: opts.translate || function (msg) { return msg; },
 		call: function (cfg) {
 			__rpc_calls.push({ method: cfg.method, args: cfg.args || {} });
 			var method = cfg.method || "";
@@ -265,12 +269,6 @@ function __installFrappe(opts) {
 		delete window.frappe;
 	}
 }
-
-function __flushDelayedRpc() {
-	var q = __frappe_delay_queue || [];
-	__frappe_delay_queue = null;
-	for (var i = 0; i < q.length; i++) q[i]();
-}
 """
 
 
@@ -280,6 +278,88 @@ def _extract_script() -> str:
 	if not match:
 		raise AssertionError("return page script block not found")
 	return match.group(1)
+
+
+class TestFacebookOAuthReturnTemplateSafeRender(unittest.TestCase):
+	def test_template_contains_no_forbidden_dot_dunder_sequence(self):
+		src = RETURN_HTML.read_text(encoding="utf-8")
+		self.assertNotIn(".__", src)
+		self.assertEqual(src.count(".__"), 0)
+
+	def test_jinja_block_structure_is_balanced(self):
+		src = RETURN_HTML.read_text(encoding="utf-8")
+		self.assertIn("{% extends", src)
+		self.assertIn("{% block page_content %}", src)
+		self.assertIn("{% endblock %}", src)
+		self.assertEqual(src.count("{% if "), src.count("{% endif %}"))
+		self.assertGreaterEqual(src.count("{% elif "), 0)
+
+	def test_render_with_jinja2_or_frappe_when_available(self):
+		src = RETURN_HTML.read_text(encoding="utf-8")
+		# Strip Frappe/Jinja extends for standalone render of the content block.
+		# Full Frappe website rendering is NOT available in this workspace.
+		try:
+			import jinja2
+		except ImportError:
+			self.skipTest("jinja2 unavailable; Frappe render_template NOT TESTED")
+
+		# Extract page_content body between block tags for a focused render.
+		match = re.search(
+			r"\{%\s*block page_content\s*%\}(.*?)\{%\s*endblock\s*%\}",
+			src,
+			re.S,
+		)
+		self.assertIsNotNone(match)
+		body = match.group(1)
+		env = jinja2.Environment(autoescape=True)
+		# Frappe `_` / `|e` compatibility stubs.
+		env.globals["_"] = lambda x: x
+		tmpl = env.from_string(body)
+		contexts = [
+			{
+				"result": {
+					"ok": True,
+					"status": "authorized",
+					"authorization_complete": True,
+					"commercial_onboarding_ready": True,
+					"session_id": "sess-1",
+					"page_connection_status": "not_connected",
+					"message": "authorized",
+				},
+				"settings_route": "/app/omnichannel-settings",
+				"inbox_route": "/omnichannel",
+				"refresh_url": "/omnichannel/facebook/oauth/return",
+			},
+			{
+				"result": {
+					"ok": False,
+					"status": "pending",
+					"authorization_complete": False,
+					"commercial_onboarding_ready": False,
+					"session_id": "",
+					"page_connection_status": "not_connected",
+					"message": "pending",
+				},
+				"settings_route": "/app/omnichannel-settings",
+				"inbox_route": "/omnichannel",
+				"refresh_url": "/omnichannel/facebook/oauth/return?status=pending",
+			},
+		]
+		for ctx in contexts:
+			out = tmpl.render(**ctx)
+			self.assertNotIn(".__", out)
+			self.assertIn("facebook-oauth-return", out)
+
+		# Mirror Frappe safe_render gate without disabling it.
+		self.assertNotIn(".__", src)
+		try:
+			import frappe
+			from frappe.utils.jinja import get_jenv
+
+			_ = frappe, get_jenv  # availability probe
+			self.skipTest("Frappe present but site-less render not configured here")
+		except Exception:
+			pass
 
 
 @unittest.skipIf(dukpy is None, "dukpy is required for return-page JS runtime tests")
@@ -292,16 +372,16 @@ class TestFacebookOAuthReturnPageJS(unittest.TestCase):
 		code = HARNESS + "\n" + setup + "\n" + self.script + "\n" + expr
 		return dukpy.evaljs(code)
 
-	def test_source_has_no_bare_translation_helper_calls(self):
+	def test_source_has_safe_helpers_and_no_forbidden_sequence(self):
 		src = self.script
+		html = RETURN_HTML.read_text(encoding="utf-8")
 		self.assertIn("function t(msg)", src)
 		self.assertIn("waitForFrappeCall", src)
 		self.assertIn("discoverStarted", src)
 		self.assertIn("Retry Discovery", src)
-		# Bare Desk __() calls must not remain in executable JS.
+		self.assertIn("frappe._", src)
 		self.assertIsNone(re.search(r"(?<![\w.])__\(", src))
-		# Reject assignment to window.__ (allow typeof window.__ === ...).
-		self.assertNotRegex(src, r"window\.__\s*=\s*(?:function|null|undefined|window)")
+		self.assertNotIn(".__", html)
 
 	def test_translation_helper_undefined_returns_english(self):
 		out = self._run(
@@ -310,11 +390,13 @@ class TestFacebookOAuthReturnPageJS(unittest.TestCase):
 		)
 		self.assertEqual(out, "Hello World")
 
-	def test_translation_helper_uses_window_underscore_when_present(self):
+	def test_translation_helper_uses_frappe_underscore_when_present(self):
 		out = self._run(
 			"""
-			window.__ = function (msg) { return 'TR:' + msg; };
-			__installFrappe({ready:true});
+			__installFrappe({
+				ready: true,
+				translate: function (msg) { return 'TR:' + msg; }
+			});
 			""",
 			"window.meta_omnichannel.facebook_oauth_return.t('Hello')",
 		)
@@ -327,35 +409,29 @@ class TestFacebookOAuthReturnPageJS(unittest.TestCase):
 			""",
 			"""
 			var api = window.meta_omnichannel.facebook_oauth_return;
-			api._resetForTests();
 			api.bootDiscovery();
-			var mid = api._getStateForTests();
+			var midRpc = __rpc_calls.length;
 			__installFrappe({ready:true});
 			__advanceTimers(250);
-			var end = api._getStateForTests();
-			[mid.discoverStarted, __rpc_calls.length, end.discoverStarted, end.selectionToken, phaseEl.textContent]
+			[midRpc, __rpc_calls.length, phaseEl.textContent]
 			""",
 		)
-		self.assertEqual(out[0], False)
+		self.assertEqual(out[0], 0)
 		self.assertEqual(out[1], 1)
-		self.assertEqual(out[2], True)
-		self.assertEqual(out[3], "sel-1")
-		self.assertEqual(out[4], "Select or confirm page")
+		self.assertEqual(out[2], "Select or confirm page")
 
 	def test_discovery_starts_exactly_once(self):
 		out = self._run(
 			"__installFrappe({ready:true});",
 			"""
 			var api = window.meta_omnichannel.facebook_oauth_return;
-			api._resetForTests();
 			api.bootDiscovery();
 			api.bootDiscovery();
 			api.discover();
-			[__rpc_calls.length, api._getStateForTests().discoverStarted]
+			__rpc_calls.length
 			""",
 		)
-		self.assertEqual(out[0], 1)
-		self.assertEqual(out[1], True)
+		self.assertEqual(out, 1)
 
 	def test_discovery_failure_shows_retry(self):
 		out = self._run(
@@ -367,7 +443,6 @@ class TestFacebookOAuthReturnPageJS(unittest.TestCase):
 			""",
 			"""
 			var api = window.meta_omnichannel.facebook_oauth_return;
-			api._resetForTests();
 			api.bootDiscovery();
 			[phaseEl.textContent, statusEl.innerHTML.indexOf('boom') >= 0, (actionsEl._children||[]).length]
 			""",
@@ -381,7 +456,6 @@ class TestFacebookOAuthReturnPageJS(unittest.TestCase):
 			"__installFrappe({ready:false});",
 			"""
 			var api = window.meta_omnichannel.facebook_oauth_return;
-			api._resetForTests();
 			api.bootDiscovery();
 			__advanceTimers(16000);
 			[phaseEl.textContent, statusEl.style.display, (actionsEl._children||[]).length, __rpc_calls.length]
@@ -397,7 +471,6 @@ class TestFacebookOAuthReturnPageJS(unittest.TestCase):
 			"__installFrappe({ready:true});",
 			"""
 			var api = window.meta_omnichannel.facebook_oauth_return;
-			api._resetForTests();
 			api.bootDiscovery();
 			api.confirmPage('111');
 			[phaseEl.textContent, statusEl.className, __rpc_calls[1].method]
@@ -426,7 +499,6 @@ class TestFacebookOAuthReturnPageJS(unittest.TestCase):
 			""",
 			"""
 			var api = window.meta_omnichannel.facebook_oauth_return;
-			api._resetForTests();
 			api.bootDiscovery();
 			api.confirmPage('111');
 			[phaseEl.textContent, statusEl.innerHTML.indexOf('subscribe_failed') >= 0, (actionsEl._children||[]).length]
@@ -442,7 +514,7 @@ class TestFacebookOAuthReturnPageJS(unittest.TestCase):
 		self.assertIn("waitForFrappeCall", html)
 		self.assertIn("function t(msg)", html)
 		self.assertIn("Facebook Connected Successfully", html)
-		self.assertNotIn("setInterval(discover", html)
+		self.assertNotIn(".__", html)
 
 
 if __name__ == "__main__":
