@@ -230,25 +230,31 @@ class TestDeployedFrontendIsPlainBundle(unittest.TestCase):
 		css = PLAIN_CSS.read_text(encoding="utf-8")
 		self.assertIn("function conversationPrimaryTitle", js)
 		self.assertIn("function buildChatHeaderTitle", js)
-		self.assertIn('provider || "") === "Facebook"', js)
 		self.assertIn("conversationPrimaryTitle(c)", js)
 		self.assertIn("conversationPrimaryTitle(selected)", js)
 		self.assertIn("page_id_label", js)
 		self.assertIn("oc-chat-page-id", js)
+		self.assertIn("oc-chat-page-name", js)
 		self.assertIn("oc-chat-title-primary", js)
-		# Page name is the primary title — not a second label.
-		self.assertNotIn("oc-chat-page-name", js)
-		self.assertNotIn(".oc-chat-page-name", css)
+		self.assertIn(".oc-chat-page-name", css)
+		self.assertIn(".oc-chat-page-id", css)
 		self.assertIn("patchPreservedChatHeader", js)
 		self.assertIn("fresh.page_name", js)
-		self.assertIn(".oc-chat-page-id", css)
-		# Header must not also paint participant_name when page_name is used.
+		# Customer primary title never prefers page_name.
+		title_fn = js[
+			js.index("function conversationPrimaryTitle") : js.index("function conversationInitials")
+		]
+		self.assertNotIn("conversationPageName", title_fn)
+		self.assertNotIn("page_name", title_fn)
+		self.assertIn("participant_name", title_fn)
+		self.assertIn("participant_id", title_fn)
+		self.assertIn("customer_name", title_fn)
 		header_fn = js[
 			js.index("function buildChatHeaderTitle") : js.index("async function loadList")
 		]
-		self.assertNotIn("selected.participant_name", header_fn)
 		self.assertIn("conversationPrimaryTitle(selected)", header_fn)
-		# List uses the same primary-title helper (one title row).
+		self.assertIn("oc-chat-page-name", header_fn)
+		self.assertIn("conversationPageName(selected)", header_fn)
 		self.assertIn("conversationPrimaryTitle(c)", js)
 
 	def test_plain_js_customer_panel_uses_primary_title(self):
@@ -261,9 +267,164 @@ class TestDeployedFrontendIsPlainBundle(unittest.TestCase):
 			"`${state.selected.provider} / ${state.selected.participant_id}`",
 			js,
 		)
+		# Facebook page metadata remains secondary in the customer panel.
+		self.assertIn('provider || "") === "Facebook"', js)
+		self.assertIn("conversationPageName(state.selected)", js)
 		# Old bold participant_name HTML injection must be gone.
 		self.assertNotIn(
 			"html: `<strong>${state.selected.participant_name || \"\"}</strong>`",
+			js,
+		)
+
+
+def conversation_primary_title(
+	c: Optional[Dict[str, Any]], *, empty_chat: str = "Select a conversation"
+) -> str:
+	"""Mirror published omnichannel.js conversationPrimaryTitle (customer-first)."""
+	if not c:
+		return empty_chat
+	contact = str(c.get("contact_display_name") or "").strip()
+	if contact:
+		return contact
+	meta = str(c.get("customer_name") or "").strip()
+	if meta:
+		return meta
+	name = str(c.get("participant_name") or "").strip()
+	pid = str(c.get("participant_id") or "").strip()
+	return name or pid or empty_chat
+
+
+class TestFacebookCustomerPageIdentitySeparation(unittest.TestCase):
+	"""Customer title must never fall back to Facebook page_name."""
+
+	def test_facebook_participant_name_is_primary(self):
+		title = conversation_primary_title(
+			{
+				"provider": "Facebook",
+				"participant_name": "Ada Lovelace",
+				"participant_id": "29485925441103212",
+				"page_name": "White box",
+				"page_id": "327138907153012",
+			}
+		)
+		self.assertEqual(title, "Ada Lovelace")
+
+	def test_missing_participant_name_falls_back_to_psid(self):
+		title = conversation_primary_title(
+			{
+				"provider": "Facebook",
+				"participant_name": "",
+				"participant_id": "29485925441103212",
+				"page_name": "White box",
+			}
+		)
+		self.assertEqual(title, "29485925441103212")
+
+	def test_page_name_never_used_as_customer_fallback(self):
+		title = conversation_primary_title(
+			{
+				"provider": "Facebook",
+				"participant_name": None,
+				"participant_id": None,
+				"page_name": "White box",
+			}
+		)
+		self.assertNotEqual(title, "White box")
+		self.assertEqual(title, "Select a conversation")
+
+	def test_instagram_titles_unchanged(self):
+		title = conversation_primary_title(
+			{
+				"provider": "Instagram",
+				"participant_name": "ig_user",
+				"participant_id": "IG-1",
+				"page_name": "ShouldNotAppear",
+			}
+		)
+		self.assertEqual(title, "ig_user")
+
+	def test_whatsapp_titles_unchanged(self):
+		title = conversation_primary_title(
+			{
+				"provider": "WhatsApp",
+				"participant_name": "wa_user",
+				"participant_id": "WA-1",
+				"page_name": "ShouldNotAppear",
+			}
+		)
+		self.assertEqual(title, "wa_user")
+
+	def test_source_primary_title_ignores_page_name(self):
+		js = PLAIN_JS.read_text(encoding="utf-8")
+		fn = js[
+			js.index("function conversationPrimaryTitle") : js.index("function conversationInitials")
+		]
+		self.assertIn("contact_display_name", fn)
+		self.assertIn("customer_name", fn)
+		self.assertIn("participant_name", fn)
+		self.assertNotIn("page_name", fn)
+		self.assertNotIn("conversationPageName", fn)
+
+	def test_manual_contact_name_beats_meta_and_page(self):
+		title = conversation_primary_title(
+			{
+				"provider": "Facebook",
+				"contact_display_name": "Manual Contact",
+				"customer_name": "Mostafa Elareef",
+				"participant_name": "29485925441103212",
+				"page_name": "White box",
+			}
+		)
+		self.assertEqual(title, "Manual Contact")
+
+	def test_meta_customer_name_beats_psid(self):
+		title = conversation_primary_title(
+			{
+				"provider": "Facebook",
+				"customer_name": "Mostafa Elareef",
+				"participant_name": "29485925441103212",
+				"page_name": "White box",
+			}
+		)
+		self.assertEqual(title, "Mostafa Elareef")
+
+	def test_source_list_header_panel_share_customer_title(self):
+		js = PLAIN_JS.read_text(encoding="utf-8")
+		self.assertIn("conversationPrimaryTitle(c)", js)
+		self.assertIn("conversationPrimaryTitle(selected)", js)
+		self.assertIn("conversationPrimaryTitle(state.selected)", js)
+		self.assertIn("patchPreservedCustomerTitle", js)
+		self.assertIn("buildCustomerAvatar(state.selected", js)
+		self.assertIn("oc-customer-title", js)
+
+	def test_source_page_name_secondary_in_header_and_panel(self):
+		js = PLAIN_JS.read_text(encoding="utf-8")
+		css = PLAIN_CSS.read_text(encoding="utf-8")
+		header_fn = js[
+			js.index("function buildChatHeaderTitle") : js.index("async function loadList")
+		]
+		self.assertIn('className: "oc-chat-page-name"', header_fn)
+		self.assertIn("conversationPageName(selected)", header_fn)
+		self.assertIn("conversationPageName(state.selected)", js)
+		self.assertIn(".oc-chat-page-name", css)
+		# Obsolete e247429 primary-page behavior must stay gone.
+		self.assertNotIn("Facebook: page_name primary", js)
+
+	def test_messaging_recipient_still_conversation_name(self):
+		"""Send APIs address the conversation doc — not display titles."""
+		js = PLAIN_JS.read_text(encoding="utf-8")
+		self.assertIn('call("meta_omnichannel.api.inbox.send_message"', js)
+		self.assertIn("conversation: conversationName", js)
+		self.assertIn("const conversationName = state.selected.name", js)
+
+	def test_contact_and_lead_links_unchanged(self):
+		js = PLAIN_JS.read_text(encoding="utf-8")
+		self.assertIn("state.panel.lead.name", js)
+		self.assertIn("state.panel.contact.name", js)
+		self.assertIn("/app/crm-lead/", js)
+		self.assertIn("/app/contact/", js)
+		self.assertIn(
+			"meta_omnichannel.crm_integration.service.get_customer_panel",
 			js,
 		)
 

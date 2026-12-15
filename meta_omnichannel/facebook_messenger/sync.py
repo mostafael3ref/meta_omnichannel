@@ -279,13 +279,22 @@ def upsert_conversation_from_connector(row: dict[str, Any]) -> str | None:
 		or ""
 	)[:500]
 	last_at_raw = row.get("last_message_at") or row.get("updated_at") or row.get("timestamp")
-	participant_name = (
-		row.get("participant_name")
-		or row.get("sender_name")
-		or row.get("name")
-		or sender_id
+	from meta_omnichannel.facebook_messenger.profile import (
+		cache_customer_profile,
+		extract_customer_fields_from_connector_row,
+		resolve_facebook_participant_name,
+	)
+
+	page_label = row.get("page_name") or row.get("pageName")
+	participant_name = resolve_facebook_participant_name(
+		row, sender_id=sender_id, page_name=page_label
 	)
 	parsed_last_at = parse_connector_datetime_for_db(last_at_raw)
+
+	# Transient cache only — never writes Meta profile fields onto Contact.
+	profile = extract_customer_fields_from_connector_row(row)
+	if profile:
+		cache_customer_profile(profile)
 
 	values = {
 		"channel": channel,
@@ -297,6 +306,20 @@ def upsert_conversation_from_connector(row: dict[str, Any]) -> str | None:
 	}
 
 	if existing:
+		existing_full = frappe.db.get_value(
+			"Omnichannel Conversation",
+			existing.name,
+			["participant_name", "participant_id"],
+			as_dict=True,
+		)
+		# Preserve a non-PSID participant_name unless Connector supplied customer_name.
+		prior = str((existing_full or {}).get("participant_name") or "").strip()
+		prior_psid = str((existing_full or {}).get("participant_id") or sender_id).strip()
+		customer_name = str((profile or {}).get("customer_name") or "").strip()
+		if prior and prior != prior_psid and not customer_name:
+			values.pop("participant_name", None)
+		elif customer_name:
+			values["participant_name"] = customer_name
 		values.update(
 			_merge_conversation_preview_fields(
 				existing_at=existing.last_message_at,

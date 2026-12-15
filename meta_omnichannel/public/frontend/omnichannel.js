@@ -1783,6 +1783,12 @@
       unread_count: fresh.unread_count,
       page_id: fresh.page_id,
       page_name: fresh.page_name,
+      contact_display_name: fresh.contact_display_name,
+      customer_name: fresh.customer_name,
+      customer_profile_pic_url: fresh.customer_profile_pic_url,
+      customer_profile_status: fresh.customer_profile_status,
+      customer_profile_fetched_at: fresh.customer_profile_fetched_at,
+      crm_contact: fresh.crm_contact,
     });
   }
 
@@ -1794,35 +1800,199 @@
     return String((c && c.page_id) || "").trim();
   }
 
-  /** Facebook: page_name primary; other providers: participant. */
+  /**
+   * Customer identity for list / header / panel.
+   * Priority: manual CRM contact → Meta customer_name → participant_name → PSID.
+   * Never use page_name — that is channel metadata, not the customer.
+   */
   function conversationPrimaryTitle(c) {
     if (!c) return t("empty_chat");
-    if (String(c.provider || "") === "Facebook") {
-      const pageName = conversationPageName(c);
-      if (pageName) return pageName;
-    }
+    const contactName = String(c.contact_display_name || "").trim();
+    if (contactName) return contactName;
+    const metaName = String(c.customer_name || "").trim();
+    if (metaName) return metaName;
     return String(c.participant_name || c.participant_id || "").trim() || t("empty_chat");
   }
 
+  function conversationInitials(c) {
+    const title = conversationPrimaryTitle(c);
+    if (!title || title === t("empty_chat")) return "?";
+    const parts = title.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+    }
+    return title.slice(0, 2).toUpperCase();
+  }
+
+  function conversationAvatarUrl(c) {
+    return safeHttpsUrl(c && c.customer_profile_pic_url);
+  }
+
+  function buildCustomerAvatar(c, className) {
+    const wrap = el("div", { className: className || "oc-avatar" });
+    const url = conversationAvatarUrl(c);
+    if (url) {
+      const img = el("img", {
+        className: "oc-avatar-img",
+        src: url,
+        alt: "",
+        loading: "lazy",
+        referrerpolicy: "no-referrer",
+      });
+      img.onerror = () => {
+        wrap.innerHTML = "";
+        wrap.appendChild(
+          el("span", { className: "oc-avatar-fallback", text: conversationInitials(c) })
+        );
+      };
+      wrap.appendChild(img);
+    } else {
+      wrap.appendChild(
+        el("span", { className: "oc-avatar-fallback", text: conversationInitials(c) })
+      );
+    }
+    return wrap;
+  }
+
+  /** Bounded Facebook profile refresh: T+60s, max 2 retries, deduped per identity. */
+  const PROFILE_REFRESH_DELAY_MS = 60000;
+  const PROFILE_REFRESH_MAX = 2;
+  const profileRefreshState = Object.create(null);
+  let profileRefreshSelected = null;
+
+  function profileIdentityKey(c) {
+    if (!c || String(c.provider || "") !== "Facebook") return null;
+    const pageId = String(c.page_id || "").trim();
+    const psid = String(c.participant_id || "").trim();
+    if (!pageId || !psid) return null;
+    return pageId + ":" + psid;
+  }
+
+  function applyProfileToConversation(c, profile) {
+    if (!c || !profile) return c;
+    const next = Object.assign({}, c, {
+      customer_name: profile.customer_name || null,
+      customer_profile_pic_url: profile.customer_profile_pic_url || null,
+      customer_profile_status: profile.customer_profile_status || null,
+      customer_profile_fetched_at: profile.customer_profile_fetched_at || null,
+    });
+    // Clear stale Meta name/pic when Connector says unavailable.
+    if (String(profile.customer_profile_status || "") === "unavailable") {
+      next.customer_name = null;
+      next.customer_profile_pic_url = null;
+    }
+    return next;
+  }
+
+  function mergeProfileIntoState(conversationName, profile) {
+    if (!conversationName || !profile) return;
+    state.conversations = (state.conversations || []).map((c) =>
+      c && c.name === conversationName ? applyProfileToConversation(c, profile) : c
+    );
+    if (state.selected && state.selected.name === conversationName) {
+      state.selected = applyProfileToConversation(state.selected, profile);
+    }
+  }
+
+  function cancelObsoleteProfileRefreshes(activeKey) {
+    Object.keys(profileRefreshState).forEach((key) => {
+      if (activeKey && key === activeKey) return;
+      const entry = profileRefreshState[key];
+      if (entry && entry.timer) clearTimeout(entry.timer);
+      if (entry) entry.timer = null;
+    });
+  }
+
+  function scheduleFacebookProfileRefresh(c) {
+    const key = profileIdentityKey(c);
+    if (!key || !c || !c.name) return;
+    profileRefreshSelected = key;
+    cancelObsoleteProfileRefreshes(key);
+    let entry = profileRefreshState[key];
+    if (!entry) {
+      entry = { attempts: 0, timer: null, inflight: false, conversation: c.name };
+      profileRefreshState[key] = entry;
+    }
+    entry.conversation = c.name;
+    const status = String(c.customer_profile_status || "").trim();
+    const hasName = Boolean(String(c.customer_name || "").trim());
+    const needsRefresh =
+      !hasName || status === "pending" || status === "" || status === "unknown";
+    if (!needsRefresh || entry.attempts >= PROFILE_REFRESH_MAX || entry.inflight || entry.timer) {
+      return;
+    }
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      runFacebookProfileRefresh(key);
+    }, PROFILE_REFRESH_DELAY_MS);
+  }
+
+  async function runFacebookProfileRefresh(key) {
+    const entry = profileRefreshState[key];
+    if (!entry || entry.inflight || entry.attempts >= PROFILE_REFRESH_MAX) return;
+    if (profileRefreshSelected !== key) return;
+    const conversationName = entry.conversation;
+    if (!conversationName) return;
+    entry.inflight = true;
+    entry.attempts += 1;
+    try {
+      const profile = await call(
+        "meta_omnichannel.facebook_messenger.api.get_customer_profile",
+        { conversation: conversationName }
+      );
+      if (profileRefreshSelected !== key) return;
+      mergeProfileIntoState(conversationName, profile || {});
+      render({ preserveChat: true, preserveCustomer: true });
+      const selected = state.selected;
+      if (
+        selected &&
+        selected.name === conversationName &&
+        entry.attempts < PROFILE_REFRESH_MAX
+      ) {
+        const st = String(selected.customer_profile_status || "");
+        if (st === "pending" || (!selected.customer_name && st !== "unavailable")) {
+          scheduleFacebookProfileRefresh(selected);
+        }
+      }
+    } catch (_) {
+      // Non-fatal — keep current labels / initials.
+    } finally {
+      entry.inflight = false;
+    }
+  }
+
   function buildChatHeaderTitle(selected) {
-    const children = [
+    const children = [];
+    if (selected) {
+      children.push(buildCustomerAvatar(selected, "oc-avatar oc-avatar-header"));
+    }
+    const textCol = [
       el("strong", {
         className: "oc-chat-title-primary",
         text: conversationPrimaryTitle(selected),
       }),
     ];
     if (selected) {
-      children.push(
+      textCol.push(
         el("div", {
           className: "channel-pill",
           text: `${selected.provider} · ${selected.status}`,
         })
       );
-      // Facebook only: one compact Page ID line (never duplicate page_name).
+      // Facebook only: page name + Page ID as secondary channel metadata.
       if (String(selected.provider || "") === "Facebook") {
+        const pageName = conversationPageName(selected);
+        if (pageName) {
+          textCol.push(
+            el("div", {
+              className: "oc-chat-page-name",
+              text: pageName,
+            })
+          );
+        }
         const pageId = conversationPageId(selected);
         if (pageId) {
-          children.push(
+          textCol.push(
             el("div", {
               className: "oc-chat-page-id",
               text: `${t("page_id_label")}: ${pageId}`,
@@ -1831,6 +2001,7 @@
         }
       }
     }
+    children.push(el("div", { className: "oc-chat-title-text" }, textCol));
     return el("div", { className: "oc-chat-title" }, children);
   }
 
@@ -1846,6 +2017,7 @@
       if (state.filter === "unread") items = items.filter((c) => (c.unread_count || 0) > 0);
       state.conversations = items;
       mergeSelectedFromList(items);
+      if (state.selected) scheduleFacebookProfileRefresh(state.selected);
     } catch (e) {
       if (gen !== listRefreshGen) return;
       state.error = e.message || String(e);
@@ -1976,6 +2148,17 @@
         if (c.last_message_at != null) state.selected.last_message_at = c.last_message_at;
         if (c.page_name != null) state.selected.page_name = c.page_name;
         if (c.page_id != null) state.selected.page_id = c.page_id;
+        if (c.contact_display_name != null) state.selected.contact_display_name = c.contact_display_name;
+        if (c.customer_name != null) state.selected.customer_name = c.customer_name;
+        if (c.customer_profile_pic_url != null) {
+          state.selected.customer_profile_pic_url = c.customer_profile_pic_url;
+        }
+        if (c.customer_profile_status != null) {
+          state.selected.customer_profile_status = c.customer_profile_status;
+        }
+        if (c.customer_profile_fetched_at != null) {
+          state.selected.customer_profile_fetched_at = c.customer_profile_fetched_at;
+        }
       }
       render();
     } catch (e) {
@@ -2029,6 +2212,27 @@
         if (seq !== openConversationSeq || openGen !== messagesRefreshGen) return;
         if (!state.selected || state.selected.name !== row.name) return;
         state.messages = (msgData && msgData.items) || [];
+        if (msgData && msgData.conversation) {
+          state.selected = Object.assign(
+            {},
+            state.selected,
+            applyProfileToConversation(state.selected, msgData.conversation),
+            {
+              contact_display_name:
+                msgData.conversation.contact_display_name != null
+                  ? msgData.conversation.contact_display_name
+                  : state.selected.contact_display_name,
+              participant_name:
+                msgData.conversation.participant_name != null
+                  ? msgData.conversation.participant_name
+                  : state.selected.participant_name,
+              page_name:
+                msgData.conversation.page_name != null
+                  ? msgData.conversation.page_name
+                  : state.selected.page_name,
+            }
+          );
+        }
         // Explicit open/read only — never from soft refresh or pagination.
         try {
           const readData = await call(
@@ -2066,6 +2270,19 @@
         state.panel = await call("meta_omnichannel.crm_integration.service.get_customer_panel", {
           conversation: row.name,
         });
+        if (state.panel && state.panel.conversation) {
+          state.selected = Object.assign(
+            {},
+            state.selected,
+            applyProfileToConversation(state.selected, state.panel.conversation),
+            {
+              contact_display_name:
+                state.panel.conversation.contact_display_name != null
+                  ? state.panel.conversation.contact_display_name
+                  : state.selected.contact_display_name,
+            }
+          );
+        }
       } catch (e) {
         if (seq !== openConversationSeq || openGen !== messagesRefreshGen) return;
         if (!state.selected || state.selected.name !== row.name) return;
@@ -2082,6 +2299,7 @@
       if (seq !== openConversationSeq) return;
       if (!state.selected || state.selected.name !== row.name) return;
       state.loadingChat = false;
+      scheduleFacebookProfileRefresh(state.selected);
       render();
       await drainPendingSoftMessageRefresh();
     }
@@ -2441,8 +2659,13 @@
 
   function patchPreservedCustomerTitle(customerEl) {
     if (!customerEl || !state.selected) return;
-    const strong = customerEl.querySelector(".oc-customer-title strong");
-    if (strong) strong.textContent = conversationPrimaryTitle(state.selected);
+    const title = customerEl.querySelector(".oc-customer-title");
+    if (!title) return;
+    const next = el("div", { className: "oc-customer-title" }, [
+      buildCustomerAvatar(state.selected, "oc-avatar oc-avatar-panel"),
+      el("strong", { text: conversationPrimaryTitle(state.selected) }),
+    ]);
+    title.replaceWith(next);
   }
 
   function render(options) {
@@ -2541,7 +2764,10 @@
             },
             [
               el("div", { className: "oc-conv-top" }, [
-                el("span", { text: conversationPrimaryTitle(c) }),
+                el("div", { className: "oc-conv-identity" }, [
+                  buildCustomerAvatar(c, "oc-avatar oc-avatar-list"),
+                  el("span", { className: "oc-conv-title", text: conversationPrimaryTitle(c) }),
+                ]),
                 c.unread_count ? el("span", { className: "oc-badge", text: String(c.unread_count) }) : null,
               ]),
               el("div", { className: "channel-pill", text: `${c.provider} · ${fmt(c.last_message_at)}` }),
@@ -2727,12 +2953,28 @@
       else {
         customer.appendChild(
           el("div", { className: "oc-customer-title" }, [
+            buildCustomerAvatar(state.selected, "oc-avatar oc-avatar-panel"),
             el("strong", { text: conversationPrimaryTitle(state.selected) }),
           ])
         );
         customer.appendChild(
           el("div", { className: "channel-pill", text: `${state.selected.provider} / ${state.selected.participant_id}` })
         );
+        if (String(state.selected.provider || "") === "Facebook") {
+          const pageName = conversationPageName(state.selected);
+          if (pageName) {
+            customer.appendChild(el("div", { className: "oc-chat-page-name", text: pageName }));
+          }
+          const pageId = conversationPageId(state.selected);
+          if (pageId) {
+            customer.appendChild(
+              el("div", {
+                className: "oc-chat-page-id",
+                text: `${t("page_id_label")}: ${pageId}`,
+              })
+            );
+          }
+        }
         customer.appendChild(
           el("p", null, [
             el("button", {

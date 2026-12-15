@@ -74,6 +74,20 @@ def notify_facebook_inbound() -> dict:
 
 
 @frappe.whitelist()
+def get_customer_profile(conversation: str) -> dict:
+	"""Return Connector Facebook customer profile for an authorized conversation.
+
+	Uses the existing server-side Connector client (X-API-Key). Never exposes
+	API keys. Soft-fails for 404 / pending / transport errors.
+	"""
+	from meta_omnichannel.facebook_messenger.profile import (
+		fetch_customer_profile_for_conversation,
+	)
+
+	return fetch_customer_profile_for_conversation(conversation)
+
+
+@frappe.whitelist()
 def rotate_inbound_notification_secret() -> dict:
 	"""Generate a new inbound HMAC secret (admin only). Returns plaintext once."""
 	ensure_omnichannel_admin()

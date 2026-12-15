@@ -21,6 +21,8 @@ MESSAGES_PATH = "/api/facebook/messages"
 SEND_PATH = "/api/facebook/messages/send"
 SEND_IMAGE_PATH = "/api/facebook/messages/send-image"
 SEND_DOCUMENT_PATH = "/api/facebook/messages/send-document"
+# Confirmed Connector customer profile route (same /api prefix as other FB paths).
+CUSTOMERS_PATH = "/api/facebook/customers"
 # Meta Messenger attachment upload limit; refuse larger Connector payloads (inbound GET).
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 # Confirmed outbound image send contract (Connector → Meta Attachment Upload API).
@@ -291,6 +293,39 @@ class FacebookConnectorAdapter:
 
 		# Never call response.json() — body is binary media.
 		return AttachmentPayload(content=content, content_type=content_type)
+
+	def get_customer_profile(self, *, page_id: str, customer_psid: str) -> dict[str, Any]:
+		"""GET /api/facebook/customers/{page_id}/{customer_psid}.
+
+		HTTP 404 means profile feature unavailable / unknown identity — returned as a
+		soft ``unavailable`` payload (never raises). Other non-success statuses raise
+		typed Connector errors. Does not call Meta Graph directly.
+		"""
+		page_id = (page_id or "").strip()
+		customer_psid = (customer_psid or "").strip()
+		if not page_id or not customer_psid:
+			raise ConnectorError("get_customer_profile: page_id and customer_psid are required")
+
+		path = (
+			f"{CUSTOMERS_PATH}/"
+			f"{quote(page_id, safe='')}/"
+			f"{quote(customer_psid, safe='')}"
+		)
+		response = self.client.request("GET", path)
+		if response.status_code == 404:
+			return {
+				"page_id": page_id,
+				"customer_psid": customer_psid,
+				"customer_name": None,
+				"customer_profile_pic_url": None,
+				"customer_profile_status": "unavailable",
+				"customer_profile_fetched_at": None,
+			}
+		_raise_for_status(response.status_code, context="get_customer_profile")
+		data = response.json() if response.content else {}
+		if not isinstance(data, dict):
+			raise ConnectorError("get_customer_profile: response must be a JSON object")
+		return data
 
 	def send_text(
 		self,

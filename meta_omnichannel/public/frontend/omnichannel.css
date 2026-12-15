@@ -105,14 +105,74 @@ body { font-family: var(--oc-font); color: var(--oc-ink); background: var(--oc-b
   min-width: 0;
   flex-shrink: 0;
 }
-.oc-chat-title { min-width: 0; }
+.oc-chat-title {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: .65rem;
+}
+.oc-chat-title-text { min-width: 0; flex: 1; }
 .oc-chat-title-primary {
   display: block;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.oc-chat-page-name {
+  margin-top: .2rem; font-size: .9rem; font-weight: 600; color: var(--oc-ink);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .oc-chat-page-id {
   margin-top: .15rem; font-size: .75rem; color: var(--oc-muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.oc-avatar {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.08);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.oc-avatar-list { width: 32px; height: 32px; }
+.oc-avatar-header { width: 40px; height: 40px; }
+.oc-avatar-panel { width: 44px; height: 44px; }
+.oc-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.oc-avatar-fallback {
+  font-size: .75rem;
+  font-weight: 700;
+  color: var(--oc-muted);
+  letter-spacing: .02em;
+}
+.oc-conv-identity {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  min-width: 0;
+  flex: 1;
+}
+.oc-conv-title {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.oc-customer-title {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  margin-bottom: .35rem;
+}
+.oc-customer-title strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .oc-messages {
   padding: 1.25rem;

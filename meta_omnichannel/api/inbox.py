@@ -63,9 +63,38 @@ def _channel_page_names(channel_names: list[Any]) -> dict[str, str]:
 	return out
 
 
-def _serialize_conversation(row, *, page_name: str | None = None) -> dict:
+def _contact_display_names(contact_names: list[Any]) -> dict[str, str]:
+	"""Batch map Contact name → display label (no N+1)."""
+	names = sorted({str(n or "").strip() for n in contact_names if str(n or "").strip()})
+	if not names:
+		return {}
+	rows = frappe.get_all(
+		"Contact",
+		filters={"name": ["in", names]},
+		fields=["name", "first_name", "last_name", "full_name"],
+		limit_page_length=len(names),
+	)
+	out: dict[str, str] = {}
+	for row in rows:
+		label = str(getattr(row, "full_name", None) or "").strip()
+		if not label:
+			first = str(getattr(row, "first_name", None) or "").strip()
+			last = str(getattr(row, "last_name", None) or "").strip()
+			label = f"{first} {last}".strip()
+		if label:
+			out[row.name] = label
+	return out
+
+
+def _serialize_conversation(
+	row,
+	*,
+	page_name: str | None = None,
+	contact_display_name: str | None = None,
+	customer_profile: dict | None = None,
+) -> dict:
 	"""Serialize a conversation row. Pass ``page_name`` from a batched Channel lookup."""
-	return {
+	payload = {
 		"name": row.name,
 		"provider": row.provider,
 		"channel": row.channel,
@@ -81,7 +110,40 @@ def _serialize_conversation(row, *, page_name: str | None = None) -> dict:
 		"crm_lead": row.crm_lead,
 		"page_id": row.page_id,
 		"page_name": (str(page_name).strip() if page_name else None) or None,
+		"contact_display_name": (str(contact_display_name).strip() if contact_display_name else None)
+		or None,
+		"customer_name": None,
+		"customer_profile_pic_url": None,
+		"customer_profile_status": None,
+		"customer_profile_fetched_at": None,
 	}
+	if customer_profile and str(getattr(row, "provider", "") or "") == "Facebook":
+		payload["customer_name"] = customer_profile.get("customer_name")
+		payload["customer_profile_pic_url"] = customer_profile.get("customer_profile_pic_url")
+		payload["customer_profile_status"] = customer_profile.get("customer_profile_status")
+		payload["customer_profile_fetched_at"] = customer_profile.get(
+			"customer_profile_fetched_at"
+		)
+	return payload
+
+
+def _profiles_for_conversation_rows(rows: list[Any]) -> dict[str, dict]:
+	"""Map conversation name → cached Facebook customer profile (transient)."""
+	from meta_omnichannel.facebook_messenger.profile import get_cached_customer_profile
+
+	out: dict[str, dict] = {}
+	for row in rows:
+		if str(getattr(row, "provider", "") or "") != "Facebook":
+			continue
+		page_id = str(getattr(row, "page_id", "") or "").strip()
+		psid = str(getattr(row, "participant_id", "") or "").strip()
+		name = str(getattr(row, "name", "") or "").strip()
+		if not page_id or not psid or not name:
+			continue
+		cached = get_cached_customer_profile(page_id, psid)
+		if cached:
+			out[name] = cached
+	return out
 
 
 _MESSAGE_LIST_FIELDS = (
@@ -193,9 +255,17 @@ def list_conversations(
 	)
 	total = frappe.db.count("Omnichannel Conversation", filters)
 	page_names = _channel_page_names([r.channel for r in rows])
+	contact_names = _contact_display_names([r.crm_contact for r in rows])
+	profiles = _profiles_for_conversation_rows(rows)
 	return {
 		"items": [
-			_serialize_conversation(r, page_name=page_names.get(r.channel)) for r in rows
+			_serialize_conversation(
+				r,
+				page_name=page_names.get(r.channel),
+				contact_display_name=contact_names.get(r.crm_contact) if r.crm_contact else None,
+				customer_profile=profiles.get(r.name),
+			)
+			for r in rows
 		],
 		"total": total,
 		"limit": limit,
@@ -211,8 +281,15 @@ def get_conversation(name: str) -> dict:
 	doc = frappe.get_doc("Omnichannel Conversation", name)
 	if not has_conversation_permission(doc, "read"):
 		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	contact_label = None
+	if doc.crm_contact:
+		contact_label = _contact_display_names([doc.crm_contact]).get(doc.crm_contact)
+	profiles = _profiles_for_conversation_rows([doc])
 	return _serialize_conversation(
-		doc, page_name=_resolve_page_name_for_channel(doc.channel)
+		doc,
+		page_name=_resolve_page_name_for_channel(doc.channel),
+		contact_display_name=contact_label,
+		customer_profile=profiles.get(doc.name),
 	)
 
 
@@ -262,6 +339,10 @@ def list_messages(conversation: str, limit: int = 50, offset: int = 0) -> dict:
 		item["attachment_file_url"] = local_urls.get(item.get("name"))
 		items.append(item)
 
+	contact_label = None
+	if conv.crm_contact:
+		contact_label = _contact_display_names([conv.crm_contact]).get(conv.crm_contact)
+	profiles = _profiles_for_conversation_rows([conv])
 	return {
 		"items": items,
 		"total": total,
@@ -270,7 +351,10 @@ def list_messages(conversation: str, limit: int = 50, offset: int = 0) -> dict:
 		"has_more": offset + len(rows) < total,
 		"next_offset": offset + len(rows) if offset + len(rows) < total else None,
 		"conversation": _serialize_conversation(
-			conv, page_name=_resolve_page_name_for_channel(conv.channel)
+			conv,
+			page_name=_resolve_page_name_for_channel(conv.channel),
+			contact_display_name=contact_label,
+			customer_profile=profiles.get(conv.name),
 		),
 	}
 

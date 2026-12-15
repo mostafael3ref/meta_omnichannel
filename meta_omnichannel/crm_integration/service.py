@@ -134,7 +134,7 @@ def get_customer_panel(conversation: str) -> dict:
 		contact = frappe.db.get_value(
 			"Contact",
 			conv.crm_contact,
-			["name", "first_name", "last_name", "email_id", "mobile_no"],
+			["name", "first_name", "last_name", "email_id", "mobile_no", "full_name"],
 			as_dict=True,
 		)
 	if conv.crm_lead and frappe.db.exists("CRM Lead", conv.crm_lead):
@@ -151,7 +151,22 @@ def get_customer_panel(conversation: str) -> dict:
 		order_by="creation desc",
 		limit_page_length=20,
 	)
-	return {
+	contact_display_name = None
+	if contact:
+		contact_display_name = (
+			str(contact.get("full_name") or "").strip()
+			or f"{str(contact.get('first_name') or '').strip()} {str(contact.get('last_name') or '').strip()}".strip()
+			or None
+		)
+	customer_profile = None
+	if str(conv.provider or "") == "Facebook":
+		from meta_omnichannel.facebook_messenger.profile import get_cached_customer_profile
+
+		customer_profile = get_cached_customer_profile(
+			str(conv.page_id or ""), str(conv.participant_id or "")
+		)
+
+	payload = {
 		"conversation": {
 			"name": conv.name,
 			"provider": conv.provider,
@@ -159,11 +174,20 @@ def get_customer_panel(conversation: str) -> dict:
 			"assigned_to": conv.assigned_to,
 			"participant_name": conv.participant_name,
 			"participant_id": conv.participant_id,
+			"page_id": conv.page_id,
+			"contact_display_name": contact_display_name,
+			"customer_name": (customer_profile or {}).get("customer_name"),
+			"customer_profile_pic_url": (customer_profile or {}).get("customer_profile_pic_url"),
+			"customer_profile_status": (customer_profile or {}).get("customer_profile_status"),
+			"customer_profile_fetched_at": (customer_profile or {}).get(
+				"customer_profile_fetched_at"
+			),
 		},
 		"contact": contact,
 		"lead": lead,
 		"notes": notes,
 	}
+	return payload
 
 
 def _notify_assignment(conv, user: str) -> None:
