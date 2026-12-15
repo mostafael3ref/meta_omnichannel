@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -199,11 +200,16 @@ class TestDeskSourceContracts(unittest.TestCase):
 		self.assertIn("Facebook Connected Successfully", src)
 		self.assertIn("Retry Connection", src)
 		self.assertIn("Connect Selected Page", src)
+		self.assertIn("function t(msg)", src)
+		self.assertIn("waitForFrappeCall", src)
+		self.assertIn("Preparing page discovery", src)
 		# Externally supplied fields are escaped in template.
 		self.assertRegex(src, r"r\.message\s*\|\s*e")
 		self.assertRegex(src, r"r\.error\s*\|\s*e")
-		self.assertNotIn("setInterval", src)
 		self.assertNotIn("facebook_user_id", src)
+		# Bare Desk __() must not appear in the executable website script.
+		script = src.split("<script>", 1)[1].split("</script>", 1)[0]
+		self.assertIsNone(re.search(r"(?<![\w.])__\(", script))
 
 
 if __name__ == "__main__":
