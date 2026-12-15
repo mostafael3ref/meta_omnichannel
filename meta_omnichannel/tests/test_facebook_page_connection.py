@@ -6,6 +6,7 @@ import importlib
 import sys
 import types
 import unittest
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from meta_omnichannel.facebook_messenger.oauth import (
@@ -29,6 +30,78 @@ from meta_omnichannel.meta_connectors.errors import (
 )
 
 
+class RedisCompatibleCache:
+	"""Test double that mirrors Frappe RedisWrapper lock + pickled cache APIs.
+
+	- ``set`` / ``get`` / ``eval`` / ``make_key``: raw Redis semantics for locks
+	- ``set_value`` / ``get_value`` / ``delete_value``: pickled cache + request-local
+	  cache that stores missing keys as ``None`` (production Frappe behavior)
+	"""
+
+	def __init__(self):
+		self.redis: dict[Any, Any] = {}
+		self.ttls: dict[Any, Any] = {}
+		self.pickled: dict[Any, Any] = {}
+		self.local: dict[Any, Any] = {}
+		self.raise_on_set = False
+		self.raise_on_eval = False
+
+	def make_key(self, key, user=None, shared=False):
+		return f"site|{key}"
+
+	def set(self, key, value, nx=False, ex=None, **_kwargs):
+		if self.raise_on_set:
+			raise RuntimeError("redis unavailable")
+		if nx and key in self.redis:
+			return False
+		self.redis[key] = value
+		if ex is not None:
+			self.ttls[key] = ex
+		return True
+
+	def get(self, key):
+		return self.redis.get(key)
+
+	def eval(self, script, numkeys, key, *args):
+		if self.raise_on_eval:
+			raise RuntimeError("redis eval failed")
+		token = args[0] if args else None
+		# Owner-safe compare-and-delete (same contract as production Lua).
+		if "redis.call('del'" in script or 'redis.call("del"' in script:
+			if self.redis.get(key) == token:
+				self.redis.pop(key, None)
+				self.ttls.pop(key, None)
+				return 1
+			return 0
+		raise AssertionError(f"unexpected lua script in test: {script[:80]}")
+
+	def set_value(self, key, value, expires_in_sec=None, user=None):
+		# Production set_value with expires_in_sec writes Redis without local update.
+		raw = self.make_key(key, user=user)
+		self.pickled[raw] = value
+		self.ttls[raw] = expires_in_sec
+		# Intentionally do NOT update self.local — matches Frappe RedisWrapper
+		# when expires_in_sec is set (root cause of the broken lock).
+
+	def get_value(self, key, user=None, shared=False, generator=None):
+		raw = self.make_key(key, user=user, shared=shared)
+		if raw in self.local:
+			return self.local[raw]
+		if raw in self.pickled:
+			val = self.pickled[raw]
+			self.local[raw] = val
+			return val
+		# Production caches miss as None in frappe.local.cache.
+		self.local[raw] = None
+		return None
+
+	def delete_value(self, key, user=None):
+		raw = self.make_key(key, user=user)
+		self.pickled.pop(raw, None)
+		self.local.pop(raw, None)
+		self.ttls.pop(raw, None)
+
+
 def _install_fake_frappe() -> MagicMock:
 	frappe = MagicMock()
 	frappe.PermissionError = type("PermissionError", (Exception,), {})
@@ -44,22 +117,8 @@ def _install_fake_frappe() -> MagicMock:
 	frappe.db = MagicMock()
 	frappe.get_all = MagicMock(return_value=[])
 	frappe.get_roles = MagicMock(return_value=["System Manager"])
-	frappe.cache_store = {}
-	frappe.cache_ttls = {}
-
-	class _Cache:
-		def set_value(self, key, value, expires_in_sec=None):
-			frappe.cache_store[key] = value
-			frappe.cache_ttls[key] = expires_in_sec
-
-		def get_value(self, key):
-			return frappe.cache_store.get(key)
-
-		def delete_value(self, key):
-			frappe.cache_store.pop(key, None)
-			frappe.cache_ttls.pop(key, None)
-
-	frappe.cache = lambda: _Cache()
+	frappe._redis_cache = RedisCompatibleCache()
+	frappe.cache = lambda: frappe._redis_cache
 
 	settings = MagicMock()
 	settings.connector_tenant_id = "tenant-1"
@@ -273,14 +332,14 @@ class TestFacebookPageOnboardingService(unittest.TestCase):
 		cls.frappe = _install_fake_frappe()
 
 	def setUp(self):
-		self.frappe.cache_store = {}
-		self.frappe.cache_ttls = {}
+		self.frappe._redis_cache = RedisCompatibleCache()
 		self.frappe.session.user = "Administrator"
 		self.frappe.get_roles.return_value = ["System Manager"]
 		settings = MagicMock()
 		settings.connector_tenant_id = "tenant-1"
 		settings.connection_status = "Connected"
 		self.frappe.get_single.return_value = settings
+		self.frappe.db.get_value.side_effect = None
 		self.frappe.db.get_value.return_value = None
 
 		import meta_omnichannel.meta_connectors.permissions as permissions
@@ -299,6 +358,19 @@ class TestFacebookPageOnboardingService(unittest.TestCase):
 			tenant_id="tenant-1",
 			expires_in=CONNECTOR_OAUTH_SESSION_TTL_SEC,
 		)
+
+	def _discover_ready(self, page_id: str = "222", page_name: str = "Only"):
+		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.get_authorization.return_value = _auth()
+			oauth_cls.return_value.list_pages.return_value = {
+				"pages": [{"id": page_id, "name": page_name, "tasks": ["MESSAGING"]}]
+			}
+			discovered = self.pages.discover_facebook_pages(session_id="sess-pages")
+		return discovered, oauth_cls
+
+	def _raw_lock_key(self, tenant_id: str, page_id: str):
+		logical = self.pages._connect_lock_key(tenant_id, page_id)
+		return self.frappe._redis_cache.make_key(logical)
 
 	def test_discover_requires_admin(self):
 		self.frappe.session.user = "agent@example.com"
@@ -502,21 +574,206 @@ class TestFacebookPageOnboardingService(unittest.TestCase):
 		ensure.assert_called_once_with("222", "Existing")
 
 	def test_confirm_concurrent_retry_rejected(self):
-		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
-			oauth_cls.return_value.get_authorization.return_value = _auth()
-			oauth_cls.return_value.list_pages.return_value = {
-				"pages": [{"id": "222", "name": "Only", "tasks": ["MESSAGING"]}]
-			}
-			discovered = self.pages.discover_facebook_pages(session_id="sess-pages")
-			# Simulate an in-flight lock held by another request.
-			self.pages._acquire_connect_lock("tenant-1", "222")
+		discovered, oauth_cls = self._discover_ready()
+		token, status = self.pages._acquire_connect_lock("tenant-1", "222")
+		self.assertEqual(status, self.pages.LOCK_ACQUIRED)
+		self.assertTrue(token)
+		with patch.object(self.pages, "FacebookOAuthConnector") as confirm_oauth:
 			out = self.pages.confirm_facebook_page(
 				selection_token=discovered["selection_token"],
 				page_id="222",
 			)
 		self.assertFalse(out["ok"])
 		self.assertEqual(out["error_code"], "connection_in_progress")
+		confirm_oauth.return_value.connect_page.assert_not_called()
+		# Pre-held lock still owned by the first token.
+		self.assertEqual(
+			self.frappe._redis_cache.get(self._raw_lock_key("tenant-1", "222")),
+			token,
+		)
+
+	def test_local_none_cache_does_not_block_atomic_acquire(self):
+		"""Regression: Frappe get_value caches None; set_value(expires) skips local.
+
+		Old lock used get/set_value/get and rejected the first attempt. Atomic
+		SET NX must succeed even when request-local cache already holds None.
+		"""
+		logical = self.pages._connect_lock_key("tenant-1", "222")
+		cache = self.frappe._redis_cache
+		# Prime request-local miss cache the way production get_value does.
+		self.assertIsNone(cache.get_value(logical))
+		self.assertIsNone(cache.local[cache.make_key(logical)])
+
+		token, status = self.pages._acquire_connect_lock("tenant-1", "222")
+		self.assertEqual(status, self.pages.LOCK_ACQUIRED)
+		self.assertTrue(token)
+		self.assertEqual(cache.get(self._raw_lock_key("tenant-1", "222")), token)
+		# Stale local None must not matter for raw Redis ownership.
+		self.assertIsNone(cache.local[cache.make_key(logical)])
+
+	def test_first_confirm_acquires_and_releases_lock(self):
+		discovered, _ = self._discover_ready()
+		raw_key = self._raw_lock_key("tenant-1", "222")
+		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.connect_page.return_value = self._connect_ok()
+			with patch.object(
+				self.pages, "_ensure_facebook_channel", return_value="CH-222"
+			):
+				out = self.pages.confirm_facebook_page(
+					selection_token=discovered["selection_token"],
+					page_id="222",
+				)
+		self.assertTrue(out["ok"])
+		self.assertEqual(out["phase"], "facebook_connected_successfully")
+		self.assertNotIn(raw_key, self.frappe._redis_cache.redis)
+		oauth_cls.return_value.connect_page.assert_called_once()
+
+	def test_atomic_second_acquire_is_busy(self):
+		token1, status1 = self.pages._acquire_connect_lock("tenant-1", "222")
+		token2, status2 = self.pages._acquire_connect_lock("tenant-1", "222")
+		self.assertEqual(status1, self.pages.LOCK_ACQUIRED)
+		self.assertEqual(status2, self.pages.LOCK_BUSY)
+		self.assertIsNone(token2)
+		self.assertEqual(
+			self.frappe._redis_cache.get(self._raw_lock_key("tenant-1", "222")),
+			token1,
+		)
+
+	def test_release_after_connector_error(self):
+		discovered, _ = self._discover_ready()
+		raw_key = self._raw_lock_key("tenant-1", "222")
+		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.connect_page.side_effect = ConnectorError(
+				"connect failed"
+			)
+			out = self.pages.confirm_facebook_page(
+				selection_token=discovered["selection_token"],
+				page_id="222",
+			)
+		self.assertFalse(out["ok"])
+		self.assertEqual(out["error_code"], "page_connect_failed")
+		self.assertNotIn(raw_key, self.frappe._redis_cache.redis)
+
+	def test_release_after_unexpected_exception(self):
+		discovered, _ = self._discover_ready()
+		raw_key = self._raw_lock_key("tenant-1", "222")
+		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.connect_page.side_effect = RuntimeError("boom")
+			with self.assertRaises(RuntimeError):
+				self.pages.confirm_facebook_page(
+					selection_token=discovered["selection_token"],
+					page_id="222",
+				)
+		self.assertNotIn(raw_key, self.frappe._redis_cache.redis)
+
+	def test_release_after_local_channel_lookup_failure(self):
+		discovered, _ = self._discover_ready()
+		raw_key = self._raw_lock_key("tenant-1", "222")
+		self.frappe.db.get_value.side_effect = RuntimeError("db down")
+		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
+			with self.assertRaises(RuntimeError):
+				self.pages.confirm_facebook_page(
+					selection_token=discovered["selection_token"],
+					page_id="222",
+				)
 		oauth_cls.return_value.connect_page.assert_not_called()
+		self.assertNotIn(raw_key, self.frappe._redis_cache.redis)
+
+	def test_owner_safe_release_does_not_delete_foreign_token(self):
+		token, status = self.pages._acquire_connect_lock("tenant-1", "222")
+		self.assertEqual(status, self.pages.LOCK_ACQUIRED)
+		raw_key = self._raw_lock_key("tenant-1", "222")
+		# Simulate expiry + new owner before old release runs.
+		self.frappe._redis_cache.redis[raw_key] = "foreign-owner-token"
+		self.pages._release_connect_lock("tenant-1", "222", token)
+		self.assertEqual(
+			self.frappe._redis_cache.get(raw_key),
+			"foreign-owner-token",
+		)
+
+	def test_expired_lock_allows_new_owner(self):
+		token, status = self.pages._acquire_connect_lock("tenant-1", "222")
+		self.assertEqual(status, self.pages.LOCK_ACQUIRED)
+		raw_key = self._raw_lock_key("tenant-1", "222")
+		# TTL expiry: key gone from Redis.
+		self.frappe._redis_cache.redis.pop(raw_key, None)
+		token2, status2 = self.pages._acquire_connect_lock("tenant-1", "222")
+		self.assertEqual(status2, self.pages.LOCK_ACQUIRED)
+		self.assertNotEqual(token2, token)
+		# Old owner release must not delete the new lock.
+		self.pages._release_connect_lock("tenant-1", "222", token)
+		self.assertEqual(self.frappe._redis_cache.get(raw_key), token2)
+
+	def test_retry_after_failure_succeeds(self):
+		discovered, _ = self._discover_ready()
+		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.connect_page.side_effect = [
+				ConnectorError("transient"),
+				self._connect_ok(),
+			]
+			failed = self.pages.confirm_facebook_page(
+				selection_token=discovered["selection_token"],
+				page_id="222",
+			)
+			self.assertEqual(failed["error_code"], "page_connect_failed")
+			with patch.object(
+				self.pages, "_ensure_facebook_channel", return_value="CH-222"
+			):
+				ok = self.pages.confirm_facebook_page(
+					selection_token=discovered["selection_token"],
+					page_id="222",
+				)
+		self.assertTrue(ok["ok"])
+		self.assertEqual(ok["channel"], "CH-222")
+		self.assertEqual(oauth_cls.return_value.connect_page.call_count, 2)
+
+	def test_redis_unavailable_does_not_report_in_progress(self):
+		discovered, _ = self._discover_ready()
+		self.frappe._redis_cache.raise_on_set = True
+		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
+			out = self.pages.confirm_facebook_page(
+				selection_token=discovered["selection_token"],
+				page_id="222",
+			)
+		self.assertFalse(out["ok"])
+		self.assertEqual(out["error_code"], "connection_lock_unavailable")
+		self.assertNotEqual(out["error_code"], "connection_in_progress")
+		oauth_cls.return_value.connect_page.assert_not_called()
+
+	def test_already_linked_confirm_does_not_create_duplicate_channel_name(self):
+		from types import SimpleNamespace
+
+		self.frappe.db.get_value.return_value = SimpleNamespace(
+			name="CH-EXIST",
+			channel_name="Existing",
+			status="Connected",
+			is_enabled=1,
+			external_account_id="222",
+		)
+		discovered, _ = self._discover_ready()
+		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.connect_page.return_value = self._connect_ok(
+				page_name="Existing"
+			)
+			with patch.object(
+				self.pages, "_ensure_facebook_channel", return_value="CH-EXIST"
+			) as ensure:
+				out = self.pages.confirm_facebook_page(
+					selection_token=discovered["selection_token"],
+					page_id="222",
+				)
+		self.assertTrue(out["ok"])
+		self.assertTrue(out["already_linked"])
+		self.assertEqual(out["channel"], "CH-EXIST")
+		ensure.assert_called_once_with("222", "Existing")
+		oauth_cls.return_value.connect_page.assert_called_once()
+
+	def test_lock_ttl_exceeds_connector_http_budget(self):
+		self.assertGreater(
+			self.pages.CONNECT_LOCK_TTL_SEC,
+			self.pages.CONNECTOR_HTTP_BUDGET_SEC,
+		)
+		self.assertGreaterEqual(self.pages.CONNECT_LOCK_TTL_SEC, 120)
 
 	def test_confirm_identity_mismatch(self):
 		with patch.object(self.pages, "FacebookOAuthConnector") as oauth_cls:

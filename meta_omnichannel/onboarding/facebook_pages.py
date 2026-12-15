@@ -28,6 +28,10 @@ from meta_omnichannel.facebook_messenger.sync import (
 	PROVIDER as CHANNEL_PROVIDER,
 	_ensure_facebook_channel,
 )
+from meta_omnichannel.meta_connectors.client import (
+	DEFAULT_CONNECT_TIMEOUT,
+	DEFAULT_READ_TIMEOUT,
+)
 from meta_omnichannel.meta_connectors.errors import ConnectorError
 from meta_omnichannel.meta_connectors.permissions import ensure_omnichannel_admin
 from meta_omnichannel.onboarding.service import (
@@ -40,7 +44,18 @@ SELECTION_CACHE_PREFIX = "omnichannel_fb_page_select:"
 RECONCILE_CACHE_PREFIX = "omnichannel_fb_page_reconcile:"
 CONNECT_LOCK_PREFIX = "omnichannel_fb_page_connect_lock:"
 SELECTION_TTL_SEC = min(300, CONNECTOR_OAUTH_SESSION_TTL_SEC)
-CONNECT_LOCK_TTL_SEC = 60
+# ConnectorClient uses connect + read timeouts with no automatic retries.
+CONNECTOR_HTTP_BUDGET_SEC = float(DEFAULT_CONNECT_TIMEOUT) + float(DEFAULT_READ_TIMEOUT)
+# Keep ownership for the full bounded connect path (HTTP + local channel work).
+CONNECT_LOCK_TTL_SEC = max(120, int(CONNECTOR_HTTP_BUDGET_SEC) + 60)
+
+# Lua: delete lock only when ownership token still matches (raw Redis string).
+_RELEASE_CONNECT_LOCK_IF_OWNER = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+	return redis.call('del', KEYS[1])
+end
+return 0
+"""
 
 PHASE_SELECT = "select_or_confirm_page"
 PHASE_EMPTY = "empty_page_list"
@@ -50,6 +65,10 @@ PHASE_CONNECTED = "facebook_connected_successfully"
 PHASE_FAILED = "connection_failed"
 PHASE_NOT_READY = "authorization_not_ready"
 PHASE_BUSY = "connection_in_progress"
+
+LOCK_ACQUIRED = "acquired"
+LOCK_BUSY = "busy"
+LOCK_UNAVAILABLE = "unavailable"
 
 WEBHOOK_UNVERIFIED = "unverified"
 WEBHOOK_PENDING = "verification_pending"
@@ -123,27 +142,42 @@ def _connect_lock_key(tenant_id: str, page_id: str) -> str:
 	return f"{CONNECT_LOCK_PREFIX}{tenant_id}:{page_id}"
 
 
-def _acquire_connect_lock(tenant_id: str, page_id: str) -> str | None:
-	"""Best-effort single-flight lock for duplicate clicks / concurrent retries."""
-	key = _connect_lock_key(tenant_id, page_id)
-	cache = frappe.cache()
-	if cache.get_value(key):
-		return None
-	token = secrets.token_urlsafe(8)
-	cache.set_value(key, token, expires_in_sec=CONNECT_LOCK_TTL_SEC)
-	held = cache.get_value(key)
-	if held != token:
-		return None
-	return token
+def _acquire_connect_lock(tenant_id: str, page_id: str) -> tuple[str | None, str]:
+	"""Atomically acquire page-connect lock via Redis ``SET key token NX EX``.
+
+	Uses raw Redis values through ``cache.set`` / ``make_key`` — never
+	``get_value`` / ``set_value`` (those interact with ``frappe.local.cache``
+	and can return a stale cached ``None`` after a successful Redis write).
+
+	Returns ``(token, status)`` where status is:
+	- ``acquired`` — caller owns the lock
+	- ``busy`` — another request holds the lock
+	- ``unavailable`` — Redis/cache error (fail closed; do not connect unlocked)
+	"""
+	logical = _connect_lock_key(tenant_id, page_id)
+	token = secrets.token_hex(16)
+	try:
+		cache = frappe.cache()
+		raw_key = cache.make_key(logical) if hasattr(cache, "make_key") else logical
+		acquired = cache.set(raw_key, token, nx=True, ex=CONNECT_LOCK_TTL_SEC)
+		if acquired is True or acquired == 1:
+			return token, LOCK_ACQUIRED
+		return None, LOCK_BUSY
+	except Exception:
+		return None, LOCK_UNAVAILABLE
 
 
 def _release_connect_lock(tenant_id: str, page_id: str, token: str | None) -> None:
+	"""Owner-safe release: delete only when Redis value still matches ``token``."""
 	if not token:
 		return
-	key = _connect_lock_key(tenant_id, page_id)
-	cache = frappe.cache()
-	if cache.get_value(key) == token:
-		cache.delete_value(key)
+	logical = _connect_lock_key(tenant_id, page_id)
+	try:
+		cache = frappe.cache()
+		raw_key = cache.make_key(logical) if hasattr(cache, "make_key") else logical
+		cache.eval(_RELEASE_CONNECT_LOCK_IF_OWNER, 1, raw_key, token)
+	except Exception:
+		pass
 
 
 def _local_channel_for_page(page_id: str) -> dict[str, Any] | None:
@@ -540,43 +574,48 @@ def confirm_facebook_page(
 			error_code="facebook_user_id_missing",
 		)
 
-	lock_token = _acquire_connect_lock(tenant_id, page_id)
-	if not lock_token:
+	lock_token, lock_status = _acquire_connect_lock(tenant_id, page_id)
+	if lock_status == LOCK_BUSY:
 		return _public_error(
 			phase=PHASE_BUSY,
 			error=_("A connection attempt for this page is already in progress."),
 			error_code="connection_in_progress",
 			extra={"selection_token": selection_token, "page_id": page_id, "retryable": True},
 		)
-
-	existing = _local_channel_for_page(page_id)
-	already_linked = bool(existing)
-
-	try:
-		connected = FacebookOAuthConnector().connect_page(
-			facebook_user_id=facebook_user_id,
-			page_id=page_id,
-		)
-		# Idempotent normalize (safe if client already normalized; fills webhook defaults).
-		connected = normalize_page_connect_payload(
-			connected, context="confirm_facebook_page"
-		)
-	except ConnectorError as exc:
-		_release_connect_lock(tenant_id, page_id, lock_token)
+	if lock_status != LOCK_ACQUIRED or not lock_token:
 		return _public_error(
-			error=exc.message,
-			error_code="page_connect_failed",
-			extra={
-				"selection_token": selection_token,
-				"page_id": page_id,
-				"connection_status": getattr(exc, "connection_status", "Error"),
-				"retryable": True,
-				"already_linked": already_linked,
-				"channel": existing.name if existing else None,
-			},
+			error=_("Could not start page connection because the lock service is unavailable. Retry shortly."),
+			error_code="connection_lock_unavailable",
+			extra={"selection_token": selection_token, "page_id": page_id, "retryable": True},
 		)
 
 	try:
+		existing = _local_channel_for_page(page_id)
+		already_linked = bool(existing)
+
+		try:
+			connected = FacebookOAuthConnector().connect_page(
+				facebook_user_id=facebook_user_id,
+				page_id=page_id,
+			)
+			# Idempotent normalize (safe if client already normalized; fills webhook defaults).
+			connected = normalize_page_connect_payload(
+				connected, context="confirm_facebook_page"
+			)
+		except ConnectorError as exc:
+			return _public_error(
+				error=exc.message,
+				error_code="page_connect_failed",
+				extra={
+					"selection_token": selection_token,
+					"page_id": page_id,
+					"connection_status": getattr(exc, "connection_status", "Error"),
+					"retryable": True,
+					"already_linked": already_linked,
+					"channel": existing.name if existing else None,
+				},
+			)
+
 		if connected.get("tenant_id") != tenant_id:
 			return _public_error(
 				error=_("Connector tenant does not match Omnichannel Settings"),
