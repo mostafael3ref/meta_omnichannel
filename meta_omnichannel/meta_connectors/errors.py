@@ -32,6 +32,16 @@ class ConnectorForbiddenError(ConnectorError):
 		super().__init__(message, connection_status="Forbidden")
 
 
+class ConnectorConflictError(ConnectorError):
+	def __init__(self, message: str) -> None:
+		super().__init__(message, connection_status="Conflict")
+
+
+class ConnectorValidationError(ConnectorError):
+	def __init__(self, message: str) -> None:
+		super().__init__(message, connection_status="Validation Error")
+
+
 class ConnectorRateLimitError(ConnectorError):
 	def __init__(self, message: str) -> None:
 		super().__init__(message, connection_status="Rate Limited")

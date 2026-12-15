@@ -63,6 +63,7 @@ def get_context(context):
 		)
 
 	# Never put secrets / Meta user ids into template context.
+	# Page discovery/connect run only via authenticated POST (frappe.call), not GET.
 	_safe_keys = (
 		"ok",
 		"message",
@@ -87,6 +88,8 @@ def get_context(context):
 	safe_result.setdefault("page_connection_status", "not_connected")
 	safe_result.setdefault("authorization_complete", False)
 	safe_result.setdefault("commercial_onboarding_ready", False)
+	# Explicitly never expose facebook_user_id on the return page.
+	safe_result.pop("facebook_user_id", None)
 
 	context.no_cache = 1
 	context.title = _("Facebook Authorization")

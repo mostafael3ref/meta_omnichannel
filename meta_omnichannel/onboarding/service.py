@@ -1,7 +1,8 @@
-"""Meta OAuth / asset onboarding — Frappe-side Facebook OAuth (Phase 3.1).
+"""Meta OAuth onboarding — Frappe-side Facebook OAuth prepare/return (Phase 3.1).
 
-Facebook-only. Does not create Omnichannel Channels or activate messaging.
-Instagram / WhatsApp onboarding remain out of scope.
+Facebook-only prepare and authorization return. Page discovery/connection after
+authorized OAuth lives in ``onboarding.facebook_pages``. Instagram / WhatsApp
+onboarding remain out of scope.
 
 Prepare uses an empty Connector body; ``flow_mode`` and the tenant return URL
 come from Connector configuration. ERPNext return flow is ready only when
@@ -34,6 +35,9 @@ from meta_omnichannel.meta_connectors.permissions import ensure_omnichannel_admi
 FACEBOOK_OAUTH_PREPARE_PATH = PREPARE_PATH
 FACEBOOK_OAUTH_AUTHORIZATION_PATH = AUTHORIZATION_PATH
 
+# Confirmed page-connection routes (called from onboarding.facebook_pages).
+PAGES_LIST_PATH = "/api/facebook/pages/list"
+PAGES_CONNECT_PATH = "/api/facebook/pages/connect"
 # Legacy suggested paths retained for status reporting only (not called).
 PENDING_ASSETS_LIST = "/api/meta/assets"
 PENDING_ASSETS_LINK = "/api/meta/assets/link"
@@ -156,8 +160,8 @@ def _status_message(status: str, *, page_connection_status: str) -> str:
 				"Facebook user authorization completed. Page connection status: {0}."
 			).format(page_connection_status)
 		return _(
-			"Facebook user authorization completed. No Facebook Page is connected yet "
-			"(Phase 3.1)."
+			"Facebook user authorization completed. Continue on this page to discover "
+			"and confirm a Facebook Page. Webhook readiness is verified separately."
 		)
 	if status == "pending":
 		return _("Facebook authorization is still pending.")
@@ -214,10 +218,15 @@ def get_onboarding_status() -> dict:
 			"return_path": OAUTH_RETURN_PATH,
 			"active_session_id": active_session_id or None,
 			"page_connection_note": (
-				"Phase 3.1 authorizes the Facebook user only; page connection stays "
-				f"{PAGE_CONNECTION_NOT_CONNECTED} until a later step."
+				"Facebook user authorization is separate from page credential connection "
+				"and from Meta webhook (subscribed_apps) verification."
 			),
+			"page_endpoints": [PAGES_LIST_PATH, PAGES_CONNECT_PATH],
 			"pending_page_link_endpoints": [PENDING_ASSETS_LIST, PENDING_ASSETS_LINK],
+			"webhook_note": (
+				"POST /api/facebook/pages/connect reports webhook_status / "
+				"webhook_verified after Meta subscribed_apps verification."
+			),
 		},
 	}
 

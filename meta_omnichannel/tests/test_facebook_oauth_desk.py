@@ -193,11 +193,17 @@ class TestDeskSourceContracts(unittest.TestCase):
 		self.assertIn("Missing onboarding permissions", src)
 		self.assertIn("Check status again", src)
 		self.assertIn("Omnichannel Settings", src)
+		self.assertIn("discover_facebook_pages", src)
+		self.assertIn("confirm_facebook_page", src)
+		self.assertIn("Webhook verification pending", src)
+		self.assertIn("Facebook Connected Successfully", src)
+		self.assertIn("Retry Connection", src)
+		self.assertIn("Connect Selected Page", src)
 		# Externally supplied fields are escaped in template.
 		self.assertRegex(src, r"r\.message\s*\|\s*e")
 		self.assertRegex(src, r"r\.error\s*\|\s*e")
 		self.assertNotIn("setInterval", src)
-		self.assertNotIn("poll", src.lower())
+		self.assertNotIn("facebook_user_id", src)
 
 
 if __name__ == "__main__":

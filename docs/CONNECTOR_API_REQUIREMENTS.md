@@ -80,7 +80,14 @@ Auth: `X-API-Key` (server-side). Base URL must not duplicate `/api`.
 
 ERPNext browser return path: `/omnichannel/facebook/oauth/return`.
 
-Page discovery / link (not in Phase 3.1):
+Page discovery / connect (Phase 3.2 — confirmed):
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/api/facebook/pages/list` | Body: `{ "facebook_user_id" }`. Returns `{ "pages": [{ "id", "name", "tasks" }] }`. No tokens. |
+| POST | `/api/facebook/pages/connect` | Body: `{ "facebook_user_id", "page_id" }`. Returns `{ "tenant_id", "provider", "page_id", "page_name", "credentials_connected", "webhook_status", "webhook_verified", "subscribed_fields", "webhook_error" }`. Verifies Meta `/{page-id}/subscribed_apps`. Same endpoint supports webhook retry. |
+
+Legacy suggested paths (not called):
 
 - `GET /api/meta/assets` (pending)
 - `POST /api/meta/assets/link` (pending)

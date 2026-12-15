@@ -7,15 +7,18 @@
 {% set status = (r.status or "failed") | e %}
 {% set page_status = (r.page_connection_status or "not_connected") | e %}
 {% set alert_kind = "success" if r.ok else ("warning" if status in ("pending", "expired") else "danger") %}
+{% set can_continue = r.ok and r.authorization_complete and r.commercial_onboarding_ready and r.session_id %}
 
-<div class="facebook-oauth-return" style="max-width: 42rem; margin: 2rem auto; padding: 0 1rem;">
+<div class="facebook-oauth-return" style="max-width: 42rem; margin: 2rem auto; padding: 0 1rem;"
+	data-session-id="{{ (r.session_id or '') | e }}"
+	data-can-continue="{{ '1' if can_continue else '0' }}">
   <h1>{{ _("Facebook Authorization") }}</h1>
   <p class="text-muted">
-    {{ _("This page shows Facebook user authorization for this ERPNext site.") }}
-    {{ _("It does not connect a Facebook Page or activate messaging.") }}
+    {{ _("This page continues Facebook onboarding for this ERPNext site.") }}
+    {{ _("Page credential connection is separate from Meta webhook verification.") }}
   </p>
 
-  <div class="alert alert-{{ alert_kind }}" role="status">
+  <div class="alert alert-{{ alert_kind }}" role="status" id="fb-oauth-auth-alert">
     <p><strong>{{ _("Authorization status") }}:</strong> {{ status }}</p>
     {% if r.message %}
     <p>{{ r.message | e }}</p>
@@ -40,9 +43,23 @@
     </p>
     {% elif status == "authorized" %}
     <p class="text-muted" style="margin-bottom: 0;">
-      {{ _("Facebook user authorization succeeded. A Facebook Page is still not connected.") }}
+      {{ _("Facebook user authorization succeeded. Confirm a Facebook Page below to store page credentials.") }}
     </p>
     {% endif %}
+  </div>
+
+  <div id="fb-page-onboarding" style="margin: 1.25rem 0;">
+    <h2 style="font-size: 1.1rem;">{{ _("Page connection") }}</h2>
+    <p id="fb-page-phase" class="text-muted">
+      {% if can_continue %}
+      {{ _("Discovering eligible Facebook Pages…") }}
+      {% else %}
+      {{ _("Page discovery starts after Facebook user authorization is complete and commercial onboarding is ready.") }}
+      {% endif %}
+    </p>
+    <div id="fb-page-list" style="display: none; margin: 0.75rem 0;"></div>
+    <div id="fb-page-actions" style="margin: 0.75rem 0;"></div>
+    <div id="fb-page-status" class="alert" style="display: none;" role="status"></div>
   </div>
 
   <h2 style="font-size: 1.1rem;">{{ _("What this means") }}</h2>
@@ -57,7 +74,7 @@
     <dd>
       <code>{{ page_status }}</code>
       {% if page_status == "not_connected" %}
-      — {{ _("Not a connected messaging channel (Phase 3.1)") }}
+      — {{ _("Authorization alone does not connect a Page") }}
       {% endif %}
     </dd>
 
@@ -95,4 +112,335 @@
     <a class="btn btn-default btn-sm" href="{{ inbox_route | e }}">{{ _("Open Inbox") }}</a>
   </p>
 </div>
+
+<script>
+(function () {
+	"use strict";
+	var root = document.querySelector(".facebook-oauth-return");
+	if (!root) {
+		return;
+	}
+	var sessionId = root.getAttribute("data-session-id") || "";
+	var canContinue = root.getAttribute("data-can-continue") === "1";
+	var phaseEl = document.getElementById("fb-page-phase");
+	var listEl = document.getElementById("fb-page-list");
+	var actionsEl = document.getElementById("fb-page-actions");
+	var statusEl = document.getElementById("fb-page-status");
+	var selectionToken = null;
+	var busy = false;
+
+	function escapeHtml(value) {
+		var d = document.createElement("div");
+		d.textContent = value == null ? "" : String(value);
+		return d.innerHTML;
+	}
+
+	function setPhase(text) {
+		if (phaseEl) {
+			phaseEl.textContent = text || "";
+		}
+	}
+
+	function setStatus(kind, html) {
+		if (!statusEl) {
+			return;
+		}
+		statusEl.style.display = html ? "block" : "none";
+		statusEl.className = "alert alert-" + (kind || "info");
+		statusEl.innerHTML = html || "";
+	}
+
+	function callMethod(method, args) {
+		return new Promise(function (resolve, reject) {
+			if (!(window.frappe && frappe.call)) {
+				reject(new Error("frappe_call_unavailable"));
+				return;
+			}
+			frappe.call({
+				method: method,
+				args: args || {},
+				freeze: true,
+				freeze_message: __("Working…"),
+				callback: function (r) {
+					resolve((r && r.message) || {});
+				},
+				error: function (err) {
+					reject(err || new Error("rpc_error"));
+				},
+			});
+		});
+	}
+
+	function renderPages(pages) {
+		if (!listEl || !actionsEl) {
+			return;
+		}
+		listEl.style.display = "block";
+		listEl.innerHTML = "";
+		actionsEl.innerHTML = "";
+		(pages || []).forEach(function (page) {
+			var row = document.createElement("label");
+			row.style.display = "block";
+			row.style.margin = "0.35rem 0";
+			var linkedNote = page.already_linked
+				? " (" + __("already linked") + ")"
+				: "";
+			row.innerHTML =
+				'<input type="radio" name="fb_page_pick" value="' +
+				escapeHtml(page.id) +
+				'" style="margin-right: 0.5rem;" />' +
+				"<strong>" +
+				escapeHtml(page.name) +
+				"</strong> <code>" +
+				escapeHtml(page.id) +
+				"</code>" +
+				escapeHtml(linkedNote);
+			listEl.appendChild(row);
+		});
+		var btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "btn btn-primary btn-sm";
+		btn.textContent = __("Connect Selected Page");
+		btn.addEventListener("click", function () {
+			var selected = listEl.querySelector('input[name="fb_page_pick"]:checked');
+			if (!selected) {
+				setStatus("warning", escapeHtml(__("Select a Facebook Page to continue.")));
+				return;
+			}
+			confirmPage(selected.value);
+		});
+		actionsEl.appendChild(btn);
+
+		var cancel = document.createElement("button");
+		cancel.type = "button";
+		cancel.className = "btn btn-default btn-sm";
+		cancel.style.marginLeft = "0.5rem";
+		cancel.textContent = __("Cancel");
+		cancel.addEventListener("click", function () {
+			setPhase(__("Page connection cancelled. You can discover pages again from Omnichannel Settings."));
+			listEl.style.display = "none";
+			actionsEl.innerHTML = "";
+			setStatus("info", "");
+		});
+		actionsEl.appendChild(cancel);
+	}
+
+	var lastPageId = null;
+
+	function connectionSummaryHtml(payload) {
+		return (
+			"<dl style=\"margin: 0.5rem 0 0;\">" +
+			"<dt>" +
+			escapeHtml(__("Connected page")) +
+			"</dt><dd><strong>" +
+			escapeHtml(payload.page_name || "") +
+			"</strong></dd>" +
+			"<dt>" +
+			escapeHtml(__("Page ID")) +
+			"</dt><dd><code>" +
+			escapeHtml(payload.page_id || "") +
+			"</code></dd>" +
+			"<dt>" +
+			escapeHtml(__("Connection status")) +
+			"</dt><dd><code>" +
+			escapeHtml(payload.connection_status || "") +
+			"</code></dd>" +
+			"<dt>" +
+			escapeHtml(__("Webhook status")) +
+			"</dt><dd><code>" +
+			escapeHtml(payload.webhook_status || "") +
+			"</code></dd>" +
+			"</dl>"
+		);
+	}
+
+	function showConnectOutcome(payload) {
+		if (listEl) {
+			listEl.style.display = "none";
+		}
+		if (actionsEl) {
+			actionsEl.innerHTML = "";
+		}
+		if (payload && payload.phase === "facebook_connected_successfully") {
+			setPhase(__("Facebook Connected Successfully"));
+			setStatus(
+				"success",
+				"<p><strong>" +
+					escapeHtml(__("Facebook Connected Successfully")) +
+					"</strong></p><p>" +
+					escapeHtml(payload.message || "") +
+					"</p>" +
+					connectionSummaryHtml(payload)
+			);
+			return;
+		}
+		if (payload && payload.phase === "webhook_verification_failed") {
+			setPhase(__("Verifying webhook"));
+			setStatus(
+				"warning",
+				"<p><strong>" +
+					escapeHtml(__("Webhook verification failed")) +
+					"</strong></p><p>" +
+					escapeHtml(payload.error || payload.message || "") +
+					"</p>" +
+					connectionSummaryHtml(payload)
+			);
+			addRetryConnection(payload.page_id);
+			return;
+		}
+		if (payload && payload.ok && payload.phase === "webhook_verification_pending") {
+			setPhase(__("Verifying webhook"));
+			setStatus(
+				"warning",
+				"<p><strong>" +
+					escapeHtml(__("Webhook verification pending")) +
+					"</strong></p><p>" +
+					escapeHtml(payload.message || "") +
+					"</p>" +
+					connectionSummaryHtml(payload)
+			);
+			if (payload.retryable) {
+				addRetryConnection(payload.page_id);
+			}
+			return;
+		}
+		if (payload && payload.retryable && payload.reconcile_token) {
+			setPhase(__("Connection failed"));
+			setStatus(
+				"danger",
+				escapeHtml(payload.error || __("Local channel creation failed."))
+			);
+			var retry = document.createElement("button");
+			retry.type = "button";
+			retry.className = "btn btn-primary btn-sm";
+			retry.textContent = __("Retry");
+			retry.addEventListener("click", function () {
+				retryChannel(payload.reconcile_token);
+			});
+			actionsEl.appendChild(retry);
+			return;
+		}
+		setPhase(__("Connection failed"));
+		setStatus(
+			"danger",
+			escapeHtml((payload && (payload.error || payload.message)) || __("Connection failed"))
+		);
+		if (payload && payload.retryable && payload.page_id) {
+			addRetryConnection(payload.page_id);
+		}
+	}
+
+	function addRetryConnection(pageId) {
+		if (!actionsEl || !pageId) {
+			return;
+		}
+		var retry = document.createElement("button");
+		retry.type = "button";
+		retry.className = "btn btn-primary btn-sm";
+		retry.textContent = __("Retry Connection");
+		retry.addEventListener("click", function () {
+			confirmPage(pageId);
+		});
+		actionsEl.appendChild(retry);
+	}
+
+	function confirmPage(pageId) {
+		if (busy || !selectionToken) {
+			return;
+		}
+		lastPageId = pageId;
+		busy = true;
+		setPhase(__("Connecting page…"));
+		setStatus("info", escapeHtml(__("Connecting page and verifying webhook…")));
+		callMethod("meta_omnichannel.onboarding.facebook_pages.confirm_facebook_page", {
+			selection_token: selectionToken,
+			page_id: pageId,
+		})
+			.then(function (payload) {
+				busy = false;
+				showConnectOutcome(payload || {});
+			})
+			.catch(function () {
+				busy = false;
+				setPhase(__("Connection failed"));
+				setStatus("danger", escapeHtml(__("Could not connect the Facebook Page.")));
+				if (lastPageId) {
+					addRetryConnection(lastPageId);
+				}
+			});
+	}
+
+	function retryChannel(reconcileToken) {
+		if (busy) {
+			return;
+		}
+		busy = true;
+		setPhase(__("Retrying local channel creation…"));
+		callMethod("meta_omnichannel.onboarding.facebook_pages.retry_facebook_page_channel", {
+			reconcile_token: reconcileToken,
+		})
+			.then(function (payload) {
+				busy = false;
+				showConnectOutcome(payload || {});
+			})
+			.catch(function () {
+				busy = false;
+				setStatus("danger", escapeHtml(__("Retry failed")));
+			});
+	}
+
+	function discover() {
+		if (!canContinue || !sessionId || busy) {
+			return;
+		}
+		busy = true;
+		setPhase(__("Discovering pages…"));
+		setStatus("info", "");
+		callMethod("meta_omnichannel.onboarding.facebook_pages.discover_facebook_pages", {
+			session_id: sessionId,
+		})
+			.then(function (payload) {
+				busy = false;
+				selectionToken = (payload && payload.selection_token) || null;
+				if (!payload || !payload.ok) {
+					setPhase(__("Connection failed"));
+					setStatus(
+						"danger",
+						escapeHtml(
+							(payload && (payload.error || payload.message)) ||
+								__("Could not discover Facebook Pages.")
+						)
+					);
+					return;
+				}
+				if (payload.phase === "empty_page_list") {
+					setPhase(__("No eligible pages"));
+					setStatus(
+						"warning",
+						escapeHtml(
+							payload.message ||
+								__("No Facebook Pages with messaging permission are available.")
+						)
+					);
+					return;
+				}
+				setPhase(__("Select or confirm page"));
+				renderPages(payload.pages || []);
+			})
+			.catch(function (err) {
+				busy = false;
+				if (err && err.message === "frappe_call_unavailable") {
+					setPhase(__("Reload this page while signed in to continue page connection."));
+					return;
+				}
+				setPhase(__("Connection failed"));
+				setStatus("danger", escapeHtml(__("Could not discover Facebook Pages.")));
+			});
+	}
+
+	if (canContinue) {
+		discover();
+	}
+})();
+</script>
 {% endblock %}

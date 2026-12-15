@@ -349,6 +349,11 @@ class TestFacebookOAuthOnboarding(unittest.TestCase):
 			"/api/auth/facebook/authorization",
 		)
 		self.assertEqual(out["oauth"]["return_path"], "/omnichannel/facebook/oauth/return")
+		self.assertEqual(
+			out["oauth"]["page_endpoints"],
+			["/api/facebook/pages/list", "/api/facebook/pages/connect"],
+		)
+		self.assertIn("webhook_verified", out["oauth"]["webhook_note"])
 
 
 class TestFacebookOAuthReturnPage(unittest.TestCase):

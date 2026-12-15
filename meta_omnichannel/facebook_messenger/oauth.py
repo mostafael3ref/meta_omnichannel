@@ -1,9 +1,11 @@
-"""Facebook OAuth Connector operations (Phase 3.1) — separate from messaging APIs.
+"""Facebook OAuth and page-connection Connector operations.
 
 Confirmed Connector routes (base URL must not already include ``/api``):
 
 - ``POST /api/auth/facebook/prepare`` — empty/unused JSON body; auth via ``X-API-Key``
 - ``GET /api/auth/facebook/authorization`` — authoritative session status
+- ``POST /api/facebook/pages/list`` — discover pages for a verified Facebook user
+- ``POST /api/facebook/pages/connect`` — persist page credentials (not webhook verify)
 
 ``flow_mode`` and the tenant return URL are controlled by the Connector
 (feature flag + registered tenant config), not by ERPNext request fields.
@@ -20,14 +22,19 @@ from urllib.parse import urlparse
 from meta_omnichannel.meta_connectors.client import ConnectorClient
 from meta_omnichannel.meta_connectors.errors import (
 	ConnectorAuthError,
+	ConnectorConflictError,
 	ConnectorError,
 	ConnectorForbiddenError,
 	ConnectorRateLimitError,
 	ConnectorServerError,
+	ConnectorValidationError,
 )
 
 PREPARE_PATH = "/api/auth/facebook/prepare"
 AUTHORIZATION_PATH = "/api/auth/facebook/authorization"
+PAGES_LIST_PATH = "/api/facebook/pages/list"
+PAGES_CONNECT_PATH = "/api/facebook/pages/connect"
+MESSAGING_TASK = "MESSAGING"
 
 FLOW_MODE_ERPNEXT_RETURN = "erpnext_return"
 FLOW_MODE_LEGACY = "legacy"
@@ -85,20 +92,59 @@ def is_approved_meta_login_url(url: str | None) -> bool:
 	return bool(_META_OAUTH_DIALOG_PATH.match(path))
 
 
-def _raise_for_status(status_code: int, *, context: str) -> None:
+def _detail_from_error_body(data: Any) -> str | None:
+	"""Extract a safe Connector error detail without secrets."""
+	if isinstance(data, dict):
+		detail = data.get("detail")
+		if isinstance(detail, str) and detail.strip():
+			return detail.strip()[:500]
+		if isinstance(detail, list) and detail:
+			# FastAPI 422 validation array — summarize first entry only.
+			first = detail[0]
+			if isinstance(first, dict):
+				msg = str(first.get("msg") or first.get("message") or "").strip()
+				loc = first.get("loc")
+				if msg and loc is not None:
+					return f"{msg} ({loc})"[:500]
+				if msg:
+					return msg[:500]
+			return "request validation failed"
+	return None
+
+
+def _raise_for_status(
+	status_code: int,
+	*,
+	context: str,
+	response_json: Any = None,
+) -> None:
 	if status_code in (200, 201):
 		return
+	detail = _detail_from_error_body(response_json)
+	suffix = f": {detail}" if detail else ""
 	if status_code == 401:
-		raise ConnectorAuthError(f"{context}: invalid or missing API key (HTTP 401)")
+		raise ConnectorAuthError(
+			f"{context}: invalid or missing API key (HTTP 401){suffix}"
+		)
 	if status_code == 403:
-		raise ConnectorForbiddenError(f"{context}: authorization failure (HTTP 403)")
+		raise ConnectorForbiddenError(
+			f"{context}: authorization failure (HTTP 403){suffix}"
+		)
 	if status_code == 404:
-		raise ConnectorError(f"{context}: session not found (HTTP 404)")
+		raise ConnectorError(f"{context}: session not found (HTTP 404){suffix}")
+	if status_code == 409:
+		raise ConnectorConflictError(
+			f"{context}: facebook page subscription unavailable (HTTP 409){suffix}"
+		)
+	if status_code == 422:
+		raise ConnectorValidationError(
+			f"{context}: request validation error (HTTP 422){suffix}"
+		)
 	if status_code == 429:
-		raise ConnectorRateLimitError(f"{context}: rate limited (HTTP 429)")
+		raise ConnectorRateLimitError(f"{context}: rate limited (HTTP 429){suffix}")
 	if 500 <= status_code <= 599:
-		raise ConnectorServerError(f"{context}: server error (HTTP {status_code})")
-	raise ConnectorError(f"{context}: unexpected HTTP {status_code}")
+		raise ConnectorServerError(f"{context}: server error (HTTP {status_code}){suffix}")
+	raise ConnectorError(f"{context}: unexpected HTTP {status_code}{suffix}")
 
 
 def _require_object(data: Any, *, context: str) -> dict[str, Any]:
@@ -255,8 +301,142 @@ def normalize_prepare_payload(data: dict[str, Any], *, context: str) -> dict[str
 	}
 
 
+def _safe_response_json(response: Any) -> Any:
+	try:
+		if getattr(response, "content", None):
+			return response.json()
+	except Exception:
+		return None
+	return None
+
+
+def normalize_pages_list_payload(data: Any, *, context: str) -> dict[str, Any]:
+	"""Map Connector pages/list JSON. Never accepts tokens."""
+	payload = _require_object(data, context=context)
+	raw_pages = payload.get("pages")
+	if raw_pages is None:
+		raw_pages = []
+	if not isinstance(raw_pages, list):
+		raise ConnectorError(f"{context}: pages must be a list")
+
+	pages: list[dict[str, Any]] = []
+	for index, item in enumerate(raw_pages):
+		item_ctx = f"{context}[{index}]"
+		if not isinstance(item, dict):
+			raise ConnectorError(f"{item_ctx}: page must be an object")
+		# Reject credential leakage fail-closed.
+		for secret_key in (
+			"access_token",
+			"page_access_token",
+			"user_access_token",
+			"token",
+			"api_key",
+		):
+			if item.get(secret_key):
+				raise ConnectorError(f"{item_ctx}: unexpected credential field")
+		page_id = _require_nonempty_str(item, "id", context=item_ctx)
+		name = _require_nonempty_str(item, "name", context=item_ctx)
+		tasks_raw = item.get("tasks")
+		if tasks_raw is None:
+			tasks_raw = []
+		if not isinstance(tasks_raw, list):
+			raise ConnectorError(f"{item_ctx}: tasks must be a list")
+		tasks = [str(t or "").strip() for t in tasks_raw if str(t or "").strip()]
+		pages.append({"id": page_id, "name": name, "tasks": tasks})
+
+	return {"pages": pages}
+
+
+def normalize_page_connect_payload(data: Any, *, context: str) -> dict[str, Any]:
+	"""Map Connector pages/connect JSON. Never accepts tokens.
+
+	Webhook fields are optional for backward compatibility. Missing or malformed
+	webhook fields never count as verified success.
+	"""
+	payload = _require_object(data, context=context)
+	for secret_key in (
+		"access_token",
+		"page_access_token",
+		"user_access_token",
+		"token",
+		"api_key",
+	):
+		if payload.get(secret_key):
+			raise ConnectorError(f"{context}: unexpected credential field")
+	tenant_id = _require_nonempty_str(payload, "tenant_id", context=context)
+	provider = (_require_nonempty_str(payload, "provider", context=context)).lower()
+	if provider != PROVIDER_FACEBOOK:
+		raise ConnectorError(f"{context}: unexpected provider")
+	page_id = _require_nonempty_str(payload, "page_id", context=context)
+	page_name = _require_nonempty_str(payload, "page_name", context=context)
+
+	credentials_connected = _optional_bool(payload, "credentials_connected")
+	if credentials_connected is None:
+		# Identity fields on HTTP 200 imply page credentials were persisted.
+		credentials_connected = True
+
+	webhook_status = (_optional_str(payload, "webhook_status") or "").strip().lower()
+	webhook_verified = _optional_bool(payload, "webhook_verified")
+	if webhook_verified is None:
+		webhook_verified = False
+	subscribed_fields = [
+		str(item).strip().lower()
+		for item in _optional_str_list(payload, "subscribed_fields")
+		if str(item or "").strip()
+	]
+	webhook_error = _optional_str(payload, "webhook_error")
+
+	return {
+		"tenant_id": tenant_id,
+		"provider": provider,
+		"page_id": page_id,
+		"page_name": page_name,
+		"credentials_connected": bool(credentials_connected),
+		"webhook_status": webhook_status,
+		"webhook_verified": bool(webhook_verified),
+		"subscribed_fields": subscribed_fields,
+		"webhook_error": webhook_error,
+	}
+
+
+def page_has_messaging_task(tasks: list[str] | None) -> bool:
+	for task in tasks or []:
+		if str(task).strip().upper() == MESSAGING_TASK:
+			return True
+	return False
+
+
+def is_webhook_fully_verified(connected: dict[str, Any] | None) -> bool:
+	"""True only when Connector reports subscribed messages verification."""
+	if not isinstance(connected, dict):
+		return False
+	if not connected.get("credentials_connected"):
+		return False
+	if connected.get("webhook_verified") is not True:
+		return False
+	status = str(connected.get("webhook_status") or "").strip().lower()
+	if status != "subscribed":
+		return False
+	fields = connected.get("subscribed_fields") or []
+	return any(str(f).strip().lower() == "messages" for f in fields)
+
+
+def normalize_webhook_status_for_ui(connected: dict[str, Any] | None) -> str:
+	"""Map Connector webhook fields to a safe UI status (never invent success)."""
+	if not isinstance(connected, dict):
+		return "verification_pending"
+	if is_webhook_fully_verified(connected):
+		return "subscribed"
+	status = str(connected.get("webhook_status") or "").strip().lower()
+	if status == "failed" or connected.get("webhook_error"):
+		return "failed"
+	if status and status != "subscribed":
+		return status
+	return "verification_pending"
+
+
 class FacebookOAuthConnector:
-	"""Typed client for confirmed Facebook OAuth Connector routes."""
+	"""Typed client for confirmed Facebook OAuth and page-connection routes."""
 
 	def __init__(self, client: ConnectorClient | None = None) -> None:
 		if client is None:
@@ -272,9 +452,11 @@ class FacebookOAuthConnector:
 			PREPARE_PATH,
 			json_body={},
 		)
-		_raise_for_status(response.status_code, context="prepare_facebook_oauth")
-		data = response.json() if response.content else {}
-		return normalize_prepare_payload(data, context="prepare_facebook_oauth")
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code, context="prepare_facebook_oauth", response_json=data
+		)
+		return normalize_prepare_payload(data or {}, context="prepare_facebook_oauth")
 
 	def get_authorization(self, *, session_id: str) -> dict[str, Any]:
 		"""GET authorization status — authoritative session result."""
@@ -287,8 +469,56 @@ class FacebookOAuthConnector:
 			AUTHORIZATION_PATH,
 			params={"session_id": session_id},
 		)
-		_raise_for_status(response.status_code, context="get_facebook_authorization")
-		data = response.json() if response.content else {}
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code,
+			context="get_facebook_authorization",
+			response_json=data,
+		)
 		return normalize_authorization_payload(
-			data, context="get_facebook_authorization"
+			data or {}, context="get_facebook_authorization"
+		)
+
+	def list_pages(self, *, facebook_user_id: str) -> dict[str, Any]:
+		"""POST pages/list — pages for the stored Facebook user token."""
+		facebook_user_id = (facebook_user_id or "").strip()
+		if not facebook_user_id:
+			raise ConnectorError("list_facebook_pages: facebook_user_id is required")
+
+		response = self.client.request(
+			"POST",
+			PAGES_LIST_PATH,
+			json_body={"facebook_user_id": facebook_user_id},
+		)
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code, context="list_facebook_pages", response_json=data
+		)
+		return normalize_pages_list_payload(data or {}, context="list_facebook_pages")
+
+	def connect_page(
+		self, *, facebook_user_id: str, page_id: str
+	) -> dict[str, Any]:
+		"""POST pages/connect — persist page credentials (webhook not verified)."""
+		facebook_user_id = (facebook_user_id or "").strip()
+		page_id = (page_id or "").strip()
+		if not facebook_user_id:
+			raise ConnectorError("connect_facebook_page: facebook_user_id is required")
+		if not page_id:
+			raise ConnectorError("connect_facebook_page: page_id is required")
+
+		response = self.client.request(
+			"POST",
+			PAGES_CONNECT_PATH,
+			json_body={
+				"facebook_user_id": facebook_user_id,
+				"page_id": page_id,
+			},
+		)
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code, context="connect_facebook_page", response_json=data
+		)
+		return normalize_page_connect_payload(
+			data or {}, context="connect_facebook_page"
 		)
