@@ -24,6 +24,8 @@ const STRINGS = {
     pending_channel: "Channel pending connector API",
     open_crm_lead: "Open Lead",
     open_contact: "Open Contact",
+    open_attachment: "Open attachment",
+    attachment_unavailable: "Attachment unavailable",
   },
   ar: {
     inbox: "الوارد",
@@ -50,6 +52,8 @@ const STRINGS = {
     pending_channel: "القناة بانتظار واجهة الموصل",
     open_crm_lead: "فتح العميل المحتمل",
     open_contact: "فتح جهة الاتصال",
+    open_attachment: "فتح المرفق",
+    attachment_unavailable: "المرفق غير متاح",
   },
 };
 

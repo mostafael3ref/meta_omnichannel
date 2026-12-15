@@ -203,6 +203,41 @@ body {
   background: var(--oc-outbound);
 }
 
+.oc-bubble-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.oc-attach {
+  margin-top: 0.4rem;
+}
+
+.oc-attach-media {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.oc-attach audio.oc-attach-media,
+.oc-attach video.oc-attach-media {
+  width: 100%;
+  max-height: 280px;
+}
+
+.oc-attach-link {
+  color: var(--oc-accent);
+  font-weight: 600;
+  word-break: break-word;
+  text-decoration: underline;
+}
+
+.oc-attach-fallback {
+  color: var(--oc-muted);
+  font-size: 0.9rem;
+}
+
 .oc-meta {
   margin-top: 0.35rem;
   font-size: 0.75rem;

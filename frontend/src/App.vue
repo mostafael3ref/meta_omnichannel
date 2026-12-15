@@ -16,6 +16,42 @@ const messages = ref([]);
 const draft = ref("");
 const panel = ref(null);
 const noteDraft = ref("");
+/** Message names whose media element failed to load — show link fallback. */
+const failedMedia = ref({});
+
+/** Accept https URLs only — never javascript:/data:/http:. */
+function safeHttpsUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:") return null;
+    return u.href;
+  } catch (_) {
+    return null;
+  }
+}
+
+function messageCaption(m) {
+  return String(m?.text_content || "").trim();
+}
+
+function attachmentLinkLabel(messageType) {
+  const kind = String(messageType || "").trim();
+  if (!rtl && (kind === "Image" || kind === "Audio" || kind === "Video" || kind === "File")) {
+    return `Open ${kind.toLowerCase()}`;
+  }
+  return t("open_attachment");
+}
+
+function markMediaFailed(name) {
+  if (!name || failedMedia.value[name]) return;
+  failedMedia.value = { ...failedMedia.value, [name]: true };
+}
+
+function mediaFailed(name) {
+  return Boolean(name && failedMedia.value[name]);
+}
 
 const navItems = [
   { id: "all", label: () => t("all") },
@@ -58,22 +94,27 @@ async function openConversation(row) {
   selected.value = row;
   loadingChat.value = true;
   error.value = "";
+  failedMedia.value = {};
+  // Messages must load independently of the customer panel.
   try {
-    const [msgData, customer] = await Promise.all([
-      call("meta_omnichannel.api.inbox.list_messages", {
-        conversation: row.name,
-        limit: 100,
-        offset: 0,
-      }),
-      call("meta_omnichannel.crm_integration.service.get_customer_panel", {
-        conversation: row.name,
-      }),
-    ]);
-    messages.value = msgData.items || [];
-    panel.value = customer;
+    const msgData = await call("meta_omnichannel.api.inbox.list_messages", {
+      conversation: row.name,
+      limit: 100,
+      offset: 0,
+    });
+    messages.value = (msgData && msgData.items) || [];
     row.unread_count = 0;
   } catch (e) {
+    messages.value = [];
     error.value = e.message || String(e);
+  }
+  try {
+    panel.value = await call("meta_omnichannel.crm_integration.service.get_customer_panel", {
+      conversation: row.name,
+    });
+  } catch (e) {
+    panel.value = null;
+    if (!error.value) error.value = e.message || String(e);
   } finally {
     loadingChat.value = false;
   }
@@ -236,10 +277,54 @@ onMounted(loadConversations);
           class="oc-bubble"
           :class="m.direction === 'Outbound' ? 'outbound' : 'inbound'"
         >
-          <div>{{ m.text_content || m.message_type }}</div>
-          <div v-if="m.attachment_url" class="oc-meta">
-            <a :href="m.attachment_url" target="_blank" rel="noopener">Attachment</a>
+          <div v-if="messageCaption(m)" class="oc-bubble-text">{{ messageCaption(m) }}</div>
+          <div v-if="safeHttpsUrl(m.attachment_url)" class="oc-attach">
+            <template v-if="!mediaFailed(m.name)">
+              <img
+                v-if="m.message_type === 'Image'"
+                class="oc-attach-media"
+                :src="safeHttpsUrl(m.attachment_url)"
+                :alt="messageCaption(m) || 'Image attachment'"
+                loading="lazy"
+                @error="markMediaFailed(m.name)"
+              />
+              <audio
+                v-else-if="m.message_type === 'Audio'"
+                class="oc-attach-media"
+                :src="safeHttpsUrl(m.attachment_url)"
+                controls
+                preload="metadata"
+                @error="markMediaFailed(m.name)"
+              />
+              <video
+                v-else-if="m.message_type === 'Video'"
+                class="oc-attach-media"
+                :src="safeHttpsUrl(m.attachment_url)"
+                controls
+                preload="metadata"
+                @error="markMediaFailed(m.name)"
+              />
+              <a
+                v-else
+                class="oc-attach-link"
+                :href="safeHttpsUrl(m.attachment_url)"
+                target="_blank"
+                rel="noopener noreferrer"
+              >{{ attachmentLinkLabel(m.message_type === 'File' ? 'File' : m.message_type) }}</a>
+            </template>
+            <a
+              v-else
+              class="oc-attach-link"
+              :href="safeHttpsUrl(m.attachment_url)"
+              target="_blank"
+              rel="noopener noreferrer"
+            >{{ attachmentLinkLabel(m.message_type) }}</a>
           </div>
+          <div
+            v-else-if="m.attachment_url"
+            class="oc-attach-fallback"
+          >{{ t("attachment_unavailable") }}</div>
+          <div v-else-if="!messageCaption(m)">{{ m.message_type }}</div>
           <div class="oc-meta">
             {{ formatTime(m.sent_at) }}
             <span v-if="m.direction === 'Outbound'"> · {{ m.delivery_status }}</span>
