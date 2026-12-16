@@ -60,6 +60,9 @@ class TestFacebookAttachmentJob(unittest.TestCase):
 		self.frappe.db.commit = MagicMock()
 		self.frappe.db.rollback = MagicMock()
 		self.frappe.db.set_value.side_effect = None
+		# No channel → skip deletion write-gate; message exists for enqueue.
+		self.frappe.db.get_value.side_effect = None
+		self.frappe.db.get_value.return_value = None
 		self.frappe.enqueue.reset_mock()
 		self.frappe.enqueue.return_value = SimpleNamespace(id="job-1")
 		self.frappe.throw.reset_mock(side_effect=True)
@@ -90,6 +93,14 @@ class TestFacebookAttachmentJob(unittest.TestCase):
 
 		# Default: not Ready
 		self.frappe.get_all.return_value = []
+		self._block_patch = patch(
+			"meta_omnichannel.onboarding.facebook_account_deletion.facebook_page_write_blocked",
+			return_value=False,
+		)
+		self._block_patch.start()
+
+	def tearDown(self):
+		self._block_patch.stop()
 
 	def test_deterministic_job_id(self):
 		a = self.media.attachment_persist_job_id("MSG-1", 0)

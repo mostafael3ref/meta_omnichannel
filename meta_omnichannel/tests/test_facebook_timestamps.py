@@ -9,7 +9,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 class TestFacebookTimestampUpsert(unittest.TestCase):
@@ -17,6 +17,8 @@ class TestFacebookTimestampUpsert(unittest.TestCase):
 	def setUpClass(cls):
 		frappe = MagicMock()
 		frappe.db = MagicMock()
+		frappe.db.exists = MagicMock(return_value=False)
+		frappe.get_all = MagicMock(return_value=[])
 		frappe.get_doc = MagicMock()
 		sys.modules["frappe"] = frappe
 		utils = types.ModuleType("frappe.utils")
@@ -37,10 +39,20 @@ class TestFacebookTimestampUpsert(unittest.TestCase):
 		self.frappe.get_doc.reset_mock(side_effect=True, return_value=True)
 		self.frappe.db.get_value.side_effect = None
 		self.frappe.db.get_value.return_value = None
+		self.frappe.db.exists.return_value = False
+		self.frappe.get_all.return_value = []
 		self.utils.get_system_timezone.return_value = "UTC"
 		doc = MagicMock()
 		doc.name = "MSG-NEW"
 		self.frappe.get_doc.return_value = doc
+		self._block_patch = patch(
+			"meta_omnichannel.onboarding.facebook_account_deletion.facebook_page_write_blocked",
+			return_value=False,
+		)
+		self._block_patch.start()
+
+	def tearDown(self):
+		self._block_patch.stop()
 
 	def _inserted(self):
 		return self.frappe.get_doc.call_args.args[0]
@@ -195,9 +207,20 @@ class TestFacebookTimestampUpsert(unittest.TestCase):
 		)
 		self.frappe.db.set_value.assert_not_called()
 
+	def _connected_channel_get_value(self, doctype, filters=None, fieldname=None, *args, **kwargs):
+		"""Sync upserts only when a Connected Channel already exists."""
+		if doctype == "Omnichannel Channel":
+			return SimpleNamespace(
+				name="CH-1",
+				channel_name="Page",
+				external_account_name="Page",
+				status="Connected",
+				is_enabled=1,
+			)
+		return None
+
 	def test_conversation_last_message_at_uses_shared_parser(self):
-		self.frappe.db.get_value.side_effect = None
-		self.frappe.db.get_value.return_value = None
+		self.frappe.db.get_value.side_effect = self._connected_channel_get_value
 		doc = MagicMock()
 		doc.name = "CONV-NEW"
 		self.frappe.get_doc.return_value = doc
@@ -213,7 +236,7 @@ class TestFacebookTimestampUpsert(unittest.TestCase):
 		self.assertEqual(fields["last_message_at"], datetime(2026, 11, 18, 15, 8, 41))
 
 	def test_conversation_invalid_last_message_at_omitted(self):
-		self.frappe.db.get_value.return_value = None
+		self.frappe.db.get_value.side_effect = self._connected_channel_get_value
 		doc = MagicMock()
 		doc.name = "CONV-NEW"
 		self.frappe.get_doc.return_value = doc

@@ -111,6 +111,9 @@ def enqueue_facebook_attachment_persist(
 	Returns ``None`` when skipped; otherwise the RQ Job (or direct call result).
 	"""
 	from meta_omnichannel.facebook_messenger import media as fb_media
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		facebook_page_write_blocked,
+	)
 
 	index = fb_media._parse_attachment_index(attachment_index)
 	message_name = (message_name or "").strip()
@@ -124,6 +127,21 @@ def enqueue_facebook_attachment_persist(
 			_("Omnichannel Message {0} not found").format(message_name),
 			frappe.ValidationError,
 		)
+	channel_name = frappe.db.get_value(
+		fb_media.MESSAGE_DOCTYPE,
+		message_name,
+		"channel",
+	)
+	if channel_name:
+		ext = frappe.db.get_value(
+			"Omnichannel Channel", channel_name, "external_account_id"
+		)
+		if ext and facebook_page_write_blocked(str(ext)):
+			get_logger().info(
+				"facebook_attachment_persist_skip_deletion message=%s",
+				message_name,
+			)
+			return None
 	if fb_media.is_attachment_ready(message_name, index):
 		get_logger().info(
 			"facebook_attachment_persist_skip_ready message=%s index=%s",
@@ -168,6 +186,33 @@ def run_facebook_attachment_persist(
 			_("Omnichannel Message {0} not found").format(message_name),
 			frappe.ValidationError,
 		)
+
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		facebook_page_write_blocked,
+	)
+
+	channel_name = frappe.db.get_value(
+		fb_media.MESSAGE_DOCTYPE, message_name, "channel"
+	)
+	if channel_name:
+		ext = frappe.db.get_value(
+			"Omnichannel Channel", channel_name, "external_account_id"
+		)
+		if ext and facebook_page_write_blocked(str(ext)):
+			get_logger().info(
+				"facebook_attachment_persist_run_skip_deletion message=%s",
+				message_name,
+			)
+			return fb_media._result(
+				ok=False,
+				message=message_name,
+				attachment_index=index,
+				status="Pending",
+				error="Facebook Page has a permanent deletion in progress",
+				downloaded=False,
+				retryable=True,
+				lock_lost=False,
+			)
 
 	with fb_media.attachment_persist_lock(message_name, index) as lock:
 		if lock is None:

@@ -103,6 +103,7 @@ class TestInstagramMessageSyncLoop(unittest.TestCase):
 			page_id="IG_ACCT",
 			participant_id="IGSID_1",
 		)
+		self.frappe.db.get_value.side_effect = None
 		self.frappe.db.get_value.return_value = SimpleNamespace(
 			last_inbound_at=None,
 			last_message_at=None,
@@ -372,16 +373,22 @@ class TestInstagramMessageSyncLoop(unittest.TestCase):
 		)
 		self.frappe.get_doc.return_value = conv
 		self.frappe.db.count.return_value = 0
-		self.frappe.db.get_value.return_value = SimpleNamespace(
-			last_inbound_at=None,
-			last_message_at=None,
-		)
+
+		def _get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+			if doctype == "Omnichannel Channel":
+				return SimpleNamespace(status="Connected", is_enabled=1)
+			return SimpleNamespace(last_inbound_at=None, last_message_at=None)
+
+		self.frappe.db.get_value.side_effect = _get_value
 		adapter = MagicMock()
 		adapter.get_messages.return_value = {
 			"messages": [{"direction": "inbound", "message_id": "fb1", "text": "x"}],
 			"has_more": False,
 		}
-		with patch.object(self.fb, "FacebookConnectorAdapter", return_value=adapter), patch.object(
+		with patch(
+			"meta_omnichannel.onboarding.facebook_account_deletion.facebook_page_write_blocked",
+			return_value=False,
+		), patch.object(self.fb, "FacebookConnectorAdapter", return_value=adapter), patch.object(
 			self.fb, "start_sync_log", return_value="LOG-FB"
 		), patch.object(self.fb, "finish_sync_log"), patch.object(
 			self.fb, "_maybe_refresh_conversation_preview_from_local_messages"

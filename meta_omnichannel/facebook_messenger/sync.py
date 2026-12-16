@@ -155,14 +155,34 @@ def build_message_dedup_fingerprint(
 	return _payload_hash(fp_payload)
 
 
-def _ensure_facebook_channel(page_id: str, page_name: str | None = None) -> str:
+def _ensure_facebook_channel(
+	page_id: str,
+	page_name: str | None = None,
+	*,
+	reactivate: bool = False,
+) -> str:
 	"""Return Omnichannel Channel for ``page_id``, creating or renaming as needed.
 
 	When the channel already exists and ``page_name`` is a non-empty string, update
 	``channel_name`` / ``external_account_name`` only if they differ. Blank
 	``page_name`` leaves existing names unchanged. Document name (ID), Page ID,
 	and linked conversations/messages are never rewritten.
+
+	``reactivate=True`` is reserved for authorized connect/reconnect flows.
+	Scheduled sync and inbound must not silently reconnect a Disconnected Channel.
+	Active permanent-deletion jobs block create/reactivate.
 	"""
+	page_id = (page_id or "").strip()
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		facebook_page_write_blocked,
+	)
+
+	if facebook_page_write_blocked(page_id):
+		frappe.throw(
+			"Facebook Page has a permanent deletion in progress",
+			frappe.ValidationError,
+		)
+
 	existing = frappe.db.get_value(
 		"Omnichannel Channel",
 		{"provider": PROVIDER, "external_account_id": page_id},
@@ -177,11 +197,12 @@ def _ensure_facebook_channel(page_id: str, page_name: str | None = None) -> str:
 				patch["channel_name"] = cleaned
 			if (existing.external_account_name or "") != cleaned:
 				patch["external_account_name"] = cleaned
-		# Reactivate the same Channel identity after reconnect (never duplicate).
-		if (existing.status or "") != "Connected":
-			patch["status"] = "Connected"
-		if not cint(existing.is_enabled):
-			patch["is_enabled"] = 1
+		# Reactivate only for authorized reconnect/connect (never via sync/inbound).
+		if reactivate:
+			if (existing.status or "") != "Connected":
+				patch["status"] = "Connected"
+			if not cint(existing.is_enabled):
+				patch["is_enabled"] = 1
 		if patch:
 			frappe.db.set_value(
 				"Omnichannel Channel",
@@ -190,6 +211,12 @@ def _ensure_facebook_channel(page_id: str, page_name: str | None = None) -> str:
 				update_modified=False,
 			)
 		return existing.name
+	if not reactivate:
+		# Do not invent a Connected Channel from sync/inbound while disconnected/absent.
+		frappe.throw(
+			"Facebook Page is not linked for write",
+			frappe.ValidationError,
+		)
 	doc = frappe.get_doc(
 		{
 			"doctype": "Omnichannel Channel",
@@ -268,7 +295,32 @@ def upsert_conversation_from_connector(row: dict[str, Any]) -> str | None:
 	if not page_id or not sender_id:
 		return None
 
-	channel = _ensure_facebook_channel(page_id, row.get("page_name") or row.get("pageName"))
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		facebook_page_write_blocked,
+	)
+
+	if facebook_page_write_blocked(page_id):
+		return None
+
+	# Sync must not create/reactivate Channels; only update when already Connected.
+	existing_channel = frappe.db.get_value(
+		"Omnichannel Channel",
+		{"provider": PROVIDER, "external_account_id": page_id},
+		["name", "status", "is_enabled"],
+		as_dict=True,
+	)
+	if not existing_channel:
+		return None
+	if (existing_channel.status or "") != "Connected" or not cint(
+		existing_channel.is_enabled
+	):
+		return None
+	try:
+		channel = _ensure_facebook_channel(
+			page_id, row.get("page_name") or row.get("pageName"), reactivate=False
+		)
+	except Exception:
+		return None
 	key = thread_key(page_id, sender_id)
 	existing = frappe.db.get_value(
 		"Omnichannel Conversation",
@@ -509,6 +561,16 @@ def upsert_message_from_connector(
 	count_unread: bool = False,
 	unread_watermark: datetime | None = None,
 ) -> str | None:
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		facebook_page_write_blocked,
+	)
+
+	page_id = frappe.db.get_value(
+		"Omnichannel Channel", channel, "external_account_id"
+	)
+	if page_id and facebook_page_write_blocked(str(page_id)):
+		return None
+
 	external_id = str(
 		row.get("id") or row.get("message_id") or row.get("mid") or row.get("external_message_id") or ""
 	).strip()
@@ -645,6 +707,34 @@ def sync_conversation_messages(conversation_name: str, *, limit: int = 50, max_p
 	conv = frappe.get_doc("Omnichannel Conversation", conversation_name)
 	if conv.provider != PROVIDER:
 		frappe.throw("Not a Facebook conversation")
+
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		facebook_page_write_blocked,
+	)
+
+	page_id = str(conv.page_id or "").strip()
+	if page_id and facebook_page_write_blocked(page_id):
+		return {
+			"ok": False,
+			"processed": 0,
+			"error": "Facebook Page has a permanent deletion in progress",
+			"skipped": True,
+		}
+	channel_meta = frappe.db.get_value(
+		"Omnichannel Channel",
+		conv.channel,
+		["status", "is_enabled"],
+		as_dict=True,
+	)
+	if not channel_meta or (channel_meta.status or "") != "Connected" or not cint(
+		channel_meta.is_enabled
+	):
+		return {
+			"ok": False,
+			"processed": 0,
+			"error": "Facebook Channel is not Connected",
+			"skipped": True,
+		}
 
 	# Pre-sync watermark + initial-import guard (see docstring limitation).
 	prior_message_count = frappe.db.count(

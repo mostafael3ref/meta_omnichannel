@@ -1,0 +1,193 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "hash",
+ "creation": "2026-12-16 12:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "tenant_id",
+  "provider",
+  "page_id",
+  "page_name",
+  "channel_name",
+  "local_operation_id",
+  "connector_deletion_operation_id",
+  "connector_generation",
+  "lifecycle_status",
+  "checkpoint",
+  "retry_count",
+  "error_code",
+  "error_summary",
+  "file_cleanup_manifest",
+  "local_counts_json",
+  "connector_counts_json",
+  "created_by_user",
+  "started_at",
+  "completed_at"
+ ],
+ "fields": [
+  {
+   "fieldname": "tenant_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Tenant ID",
+   "reqd": 1
+  },
+  {
+   "fieldname": "provider",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Provider",
+   "options": "Facebook\nInstagram\nWhatsApp",
+   "reqd": 1
+  },
+  {
+   "fieldname": "page_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Page ID",
+   "reqd": 1
+  },
+  {
+   "fieldname": "page_name",
+   "fieldtype": "Data",
+   "label": "Page Name"
+  },
+  {
+   "description": "Original Omnichannel Channel document name (Data, not Link). Survives Channel deletion.",
+   "fieldname": "channel_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Channel Name Snapshot",
+   "reqd": 1
+  },
+  {
+   "fieldname": "local_operation_id",
+   "fieldtype": "Data",
+   "label": "Local Operation ID",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "connector_deletion_operation_id",
+   "fieldtype": "Data",
+   "label": "Connector Deletion Operation ID"
+  },
+  {
+   "fieldname": "connector_generation",
+   "fieldtype": "Data",
+   "label": "Connector Generation"
+  },
+  {
+   "default": "confirmed",
+   "fieldname": "lifecycle_status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Lifecycle Status",
+   "options": "confirmed\nconnector_purged\nlocal_purge_pending\nlocal_purge_committed\nfile_cleanup_pending\ncompletion_pending\ncompleted\nfailed_retryable",
+   "reqd": 1
+  },
+  {
+   "fieldname": "checkpoint",
+   "fieldtype": "Data",
+   "label": "Last Successful Checkpoint"
+  },
+  {
+   "default": "0",
+   "fieldname": "retry_count",
+   "fieldtype": "Int",
+   "label": "Retry Count"
+  },
+  {
+   "fieldname": "error_code",
+   "fieldtype": "Data",
+   "label": "Error Code"
+  },
+  {
+   "fieldname": "error_summary",
+   "fieldtype": "Small Text",
+   "label": "Error Summary"
+  },
+  {
+   "description": "JSON list of exclusive File names pending post-commit cleanup. No message content.",
+   "fieldname": "file_cleanup_manifest",
+   "fieldtype": "Code",
+   "label": "File Cleanup Manifest",
+   "options": "JSON"
+  },
+  {
+   "fieldname": "local_counts_json",
+   "fieldtype": "Code",
+   "label": "Local Counts JSON",
+   "options": "JSON"
+  },
+  {
+   "fieldname": "connector_counts_json",
+   "fieldtype": "Code",
+   "label": "Connector Counts JSON",
+   "options": "JSON"
+  },
+  {
+   "fieldname": "created_by_user",
+   "fieldtype": "Link",
+   "label": "Created By User",
+   "options": "User"
+  },
+  {
+   "fieldname": "started_at",
+   "fieldtype": "Datetime",
+   "label": "Started At"
+  },
+  {
+   "fieldname": "completed_at",
+   "fieldtype": "Datetime",
+   "label": "Completed At"
+  }
+ ],
+ "issingle": 0,
+ "links": [],
+ "modified": "2026-12-16 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Meta Omnichannel",
+ "name": "Omnichannel Account Deletion Job",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 0,
+   "email": 0,
+   "export": 1,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 0,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 0,
+   "email": 0,
+   "export": 1,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "Omnichannel Administrator",
+   "share": 0,
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1,
+ "index_web_pages_for_search": 0,
+ "title_field": "page_name",
+ "search_fields": "page_id,channel_name,local_operation_id,lifecycle_status"
+}

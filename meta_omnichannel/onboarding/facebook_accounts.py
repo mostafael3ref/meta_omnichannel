@@ -101,6 +101,38 @@ def _sanitize_connection_for_ui(
 	if status == "paused":
 		can_disconnect = False
 
+	channel_status = None
+	channel_enabled = False
+	if channel:
+		channel_status = (
+			channel.get("status")
+			if isinstance(channel, dict)
+			else getattr(channel, "status", None)
+		)
+		channel_enabled = bool(
+			cint(
+				channel.get("is_enabled")
+				if isinstance(channel, dict)
+				else getattr(channel, "is_enabled", 0)
+			)
+		)
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		page_has_active_deletion_job,
+	)
+
+	page_id = str(row.get("page_id") or "").strip()
+	deletion_pending = bool(page_id and page_has_active_deletion_job(page_id))
+	can_delete_account = (
+		status == "revoked"
+		and channel is not None
+		and str(channel_status or "") == "Disconnected"
+		and not channel_enabled
+		and not deletion_pending
+		and status != "paused"
+	)
+	if deletion_pending:
+		can_reconnect = False
+
 	return {
 		"page_id": row.get("page_id"),
 		"page_name": row.get("page_name"),
@@ -119,23 +151,17 @@ def _sanitize_connection_for_ui(
 		),
 		"reconnection_required": reconnect_required,
 		"reconnection_reasons": list(row.get("reconnection_reasons") or []),
-		"can_reconnect": can_reconnect and status != "paused",
+		"can_reconnect": can_reconnect and status != "paused" and not deletion_pending,
 		"can_disconnect": can_disconnect,
+		"can_delete_account": can_delete_account,
+		"deletion_pending": deletion_pending,
 		"channel": (
 			{
 				"name": getattr(channel, "name", None)
 				if not isinstance(channel, dict)
 				else channel.get("name"),
-				"status": getattr(channel, "status", None)
-				if not isinstance(channel, dict)
-				else channel.get("status"),
-				"is_enabled": bool(
-					cint(
-						channel.get("is_enabled")
-						if isinstance(channel, dict)
-						else getattr(channel, "is_enabled", 0)
-					)
-				),
+				"status": channel_status,
+				"is_enabled": channel_enabled,
 			}
 			if channel
 			else None
@@ -378,6 +404,19 @@ def assert_page_reconnect_allowed(page_id: str) -> dict[str, Any]:
 		return _public_error(
 			error=_("page_id is required for reconnect"),
 			error_code="page_required",
+		)
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		page_has_active_deletion_job,
+	)
+
+	if page_has_active_deletion_job(page_id):
+		return _public_error(
+			error=_(
+				"Permanent Account & Data Deletion is in progress for this Page. "
+				"Reconnect is disabled until deletion completes."
+			),
+			error_code="deletion_in_progress",
+			extra={"page_id": page_id},
 		)
 	channel = _local_channel_for_page(page_id)
 	if not channel:

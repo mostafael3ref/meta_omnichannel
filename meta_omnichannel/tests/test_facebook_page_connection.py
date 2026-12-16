@@ -115,6 +115,7 @@ def _install_fake_frappe() -> MagicMock:
 	frappe._ = lambda x: x
 	frappe.session.user = "Administrator"
 	frappe.db = MagicMock()
+	frappe.db.exists = MagicMock(return_value=False)
 	frappe.get_all = MagicMock(return_value=[])
 	frappe.get_roles = MagicMock(return_value=["System Manager"])
 	frappe._redis_cache = RedisCompatibleCache()
@@ -484,7 +485,7 @@ class TestFacebookPageOnboardingService(unittest.TestCase):
 		self.assertEqual(out["phase"], "facebook_connected_successfully")
 		self.assertFalse(out["messaging_ready"])
 		self.assertFalse(out["messaging_delivery_tested"])
-		ensure.assert_called_once_with("222", "Only")
+		ensure.assert_called_once_with("222", "Only", reactivate=True)
 		oauth_cls.return_value.connect_page.assert_called_once_with(
 			facebook_user_id="fb-user-99", page_id="222"
 		)
@@ -571,7 +572,7 @@ class TestFacebookPageOnboardingService(unittest.TestCase):
 		self.assertTrue(out["already_linked"])
 		self.assertEqual(out["phase"], "facebook_connected_successfully")
 		oauth_cls.return_value.connect_page.assert_called_once()
-		ensure.assert_called_once_with("222", "Existing")
+		ensure.assert_called_once_with("222", "Existing", reactivate=True)
 
 	def test_confirm_concurrent_retry_rejected(self):
 		discovered, oauth_cls = self._discover_ready()
@@ -765,7 +766,7 @@ class TestFacebookPageOnboardingService(unittest.TestCase):
 		self.assertTrue(out["ok"])
 		self.assertTrue(out["already_linked"])
 		self.assertEqual(out["channel"], "CH-EXIST")
-		ensure.assert_called_once_with("222", "Existing")
+		ensure.assert_called_once_with("222", "Existing", reactivate=True)
 		oauth_cls.return_value.connect_page.assert_called_once()
 
 	def test_lock_ttl_exceeds_connector_http_budget(self):

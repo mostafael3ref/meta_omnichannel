@@ -107,6 +107,15 @@ def cache_customer_profile(profile: dict[str, Any]) -> None:
 	if not page_id or not psid:
 		return
 	try:
+		from meta_omnichannel.onboarding.facebook_account_deletion import (
+			facebook_page_write_blocked,
+		)
+
+		if facebook_page_write_blocked(page_id):
+			return
+	except Exception:
+		pass
+	try:
 		frappe.cache().set_value(
 			profile_cache_key(page_id, psid),
 			profile,

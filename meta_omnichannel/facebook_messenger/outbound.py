@@ -78,6 +78,20 @@ def _response_for_existing(existing, *, deduplicated: bool) -> dict:
 	return payload
 
 
+def _assert_facebook_outbound_allowed(page_id: str) -> None:
+	"""Block outbound writes while permanent Account & Data deletion is active."""
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		facebook_page_write_blocked,
+	)
+
+	page_id = (page_id or "").strip()
+	if page_id and facebook_page_write_blocked(page_id):
+		frappe.throw(
+			_("Facebook Page has a permanent deletion in progress"),
+			frappe.ValidationError,
+		)
+
+
 def send_facebook_text(
 	*,
 	conversation_name: str,
@@ -97,6 +111,7 @@ def send_facebook_text(
 	conv = frappe.get_doc("Omnichannel Conversation", conversation_name)
 	if conv.provider != "Facebook":
 		frappe.throw(_("Conversation provider does not support Facebook send"))
+	_assert_facebook_outbound_allowed(str(conv.page_id or ""))
 
 	idem = build_outbound_idempotency_key(
 		conversation_name=conv.name,
@@ -439,6 +454,7 @@ def _send_facebook_binary_attachment(
 	conv = frappe.get_doc("Omnichannel Conversation", conversation_name)
 	if conv.provider != "Facebook":
 		frappe.throw(_("Conversation provider does not support Facebook send"))
+	_assert_facebook_outbound_allowed(str(conv.page_id or ""))
 
 	idempotency_key = build_idempotency_key(
 		conversation_name=conv.name,

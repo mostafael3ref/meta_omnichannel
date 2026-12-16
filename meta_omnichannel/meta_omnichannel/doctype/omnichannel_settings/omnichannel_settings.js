@@ -413,6 +413,7 @@ frappe.provide("meta_omnichannel.settings_form");
 			return;
 		}
 		body.empty();
+		sf.loadDeletionJobs(frm);
 		if (!payload || !payload.ok) {
 			var err =
 				(payload && (payload.error || payload.message)) ||
@@ -537,12 +538,260 @@ frappe.provide("meta_omnichannel.settings_form");
 		}
 		menu.append(disconnect);
 
+		var deleteAccount = $('<a class="dropdown-item text-danger" href="#"></a>').text(
+			__("Delete Account & Data")
+		);
+		if (!row.can_delete_account) {
+			deleteAccount.addClass("disabled text-muted");
+			deleteAccount.removeClass("text-danger");
+			deleteAccount.attr("aria-disabled", "true");
+		} else {
+			deleteAccount.on("click", function (e) {
+				e.preventDefault();
+				sf.beginAccountDeletion(frm, row);
+			});
+		}
+		menu.append(deleteAccount);
+
 		var dropdown = $('<div class="dropdown" style="display:inline-block;"></div>');
 		dropdown.append(manage).append(menu);
 		actions.append(dropdown);
 		head.append(actions);
 		card.append(head);
+		if (row.deletion_pending) {
+			card.append(
+				$('<div class="text-warning" style="margin-top:0.5rem;"></div>').text(
+					__("Permanent deletion in progress")
+				)
+			);
+		}
 		return card;
+	};
+
+	sf.beginAccountDeletion = function (frm, row) {
+		if (!row || !row.page_id || !row.can_delete_account) {
+			return;
+		}
+		frappe.call({
+			method:
+				"meta_omnichannel.onboarding.facebook_account_deletion.preview_facebook_account_deletion",
+			args: { page_id: row.page_id },
+			freeze: true,
+			freeze_message: __("Preparing deletion preview…"),
+			callback: function (r) {
+				var payload = (r && r.message) || {};
+				if (!payload.ok) {
+					frappe.msgprint({
+						title: __("Deletion preview failed"),
+						indicator: "orange",
+						message: sf.escape(
+							payload.error || __("Could not prepare permanent deletion.")
+						),
+					});
+					return;
+				}
+				sf.showAccountDeletionPreview(frm, payload);
+			},
+			error: function () {
+				frappe.msgprint({
+					title: __("Deletion preview failed"),
+					indicator: "red",
+					message: __("Could not prepare permanent deletion."),
+				});
+			},
+		});
+	};
+
+	sf.showAccountDeletionPreview = function (frm, preview) {
+		var local = preview.local_counts || {};
+		var remote = preview.connector_counts || {};
+		var html =
+			"<p><strong>" +
+			sf.escape(__("Page")) +
+			":</strong> " +
+			sf.escape(preview.page_name || preview.page_id) +
+			"</p>" +
+			"<p>" +
+			sf.escape(
+				__(
+					"This permanently deletes the Facebook Channel and its exclusive ERPNext conversations, messages, notes, and attachments. Disconnect keeps history; this does not."
+				)
+			) +
+			"</p>" +
+			"<ul>" +
+			"<li>" +
+			sf.escape(__("Local conversations")) +
+			": " +
+			sf.escape(String(local.conversations || 0)) +
+			"</li>" +
+			"<li>" +
+			sf.escape(__("Local messages")) +
+			": " +
+			sf.escape(String(local.messages || 0)) +
+			"</li>" +
+			"<li>" +
+			sf.escape(__("Local notes")) +
+			": " +
+			sf.escape(String(local.notes || 0)) +
+			"</li>" +
+			"<li>" +
+			sf.escape(__("Local attachments")) +
+			": " +
+			sf.escape(String(local.attachments || 0)) +
+			"</li>" +
+			"<li>" +
+			sf.escape(__("Connector records")) +
+			": " +
+			sf.escape(JSON.stringify(remote)) +
+			"</li>" +
+			"</ul>" +
+			"<p>" +
+			sf.escape(
+				__(
+					"Manually linked Contacts and all CRM Leads are preserved. Original Messenger messages are not deleted from Meta."
+				)
+			) +
+			"</p>" +
+			"<p class=\"text-danger\"><strong>" +
+			sf.escape(__("Type the Page name to confirm permanent deletion:")) +
+			"</strong> " +
+			sf.escape(preview.typed_confirmation_required || "") +
+			"</p>";
+
+		var d = new frappe.ui.Dialog({
+			title: __("Delete Account & Data"),
+			fields: [
+				{ fieldtype: "HTML", options: html },
+				{
+					fieldname: "typed_confirmation",
+					fieldtype: "Data",
+					label: __("Page name confirmation"),
+					reqd: 1,
+				},
+			],
+			primary_action_label: __("Permanently Delete"),
+			primary_action: function (values) {
+				d.hide();
+				frappe.call({
+					method:
+						"meta_omnichannel.onboarding.facebook_account_deletion.confirm_facebook_account_deletion",
+					args: {
+						page_id: preview.page_id,
+						preview_ref: preview.preview_ref,
+						typed_confirmation: values.typed_confirmation,
+					},
+					freeze: true,
+					freeze_message: __("Deleting account and data…"),
+					callback: function (r) {
+						var payload = (r && r.message) || {};
+						if (!payload.ok) {
+							frappe.msgprint({
+								title: __("Deletion incomplete"),
+								indicator: "orange",
+								message: sf.escape(
+									payload.error ||
+										__("Deletion did not finish. You can retry from Pending Deletions.")
+								),
+							});
+							sf.loadConnectedAccounts(frm, { force: true });
+							sf.loadDeletionJobs(frm);
+							return;
+						}
+						frappe.show_alert({
+							message:
+								payload.message ||
+								__("Account and data deletion completed."),
+							indicator: "green",
+						});
+						sf.loadConnectedAccounts(frm, { force: true });
+						sf.loadDeletionJobs(frm);
+					},
+					error: function () {
+						frappe.msgprint({
+							title: __("Deletion failed"),
+							indicator: "red",
+							message: __("Could not complete permanent deletion."),
+						});
+						sf.loadDeletionJobs(frm);
+					},
+				});
+			},
+		});
+		d.show();
+	};
+
+	sf.loadDeletionJobs = function (frm) {
+		var wrap = frm.$wrapper.find(".mo-deletion-jobs");
+		if (!wrap.length) {
+			wrap = $(
+				'<div class="mo-deletion-jobs" style="margin-top:1rem;"></div>'
+			);
+			frm.$wrapper.find(".mo-connected-accounts-body").after(wrap);
+		}
+		frappe.call({
+			method:
+				"meta_omnichannel.onboarding.facebook_account_deletion.list_facebook_account_deletion_jobs",
+			args: {},
+			callback: function (r) {
+				var payload = (r && r.message) || {};
+				sf.renderDeletionJobs(frm, payload);
+			},
+		});
+	};
+
+	sf.renderDeletionJobs = function (frm, payload) {
+		var wrap = frm.$wrapper.find(".mo-deletion-jobs");
+		if (!wrap.length) {
+			return;
+		}
+		wrap.empty();
+		var jobs = (payload && payload.jobs) || [];
+		var pending = jobs.filter(function (j) {
+			return j && j.lifecycle_status && j.lifecycle_status !== "completed";
+		});
+		if (!pending.length) {
+			return;
+		}
+		wrap.append(
+			$("<h4></h4>").text(__("Pending Account Deletions"))
+		);
+		pending.forEach(function (job) {
+			var row = $(
+				'<div class="mo-deletion-job" style="padding:0.5rem 0;border-bottom:1px solid var(--border-color);"></div>'
+			);
+			row.append(
+				$("<div></div>").text(
+					(job.page_name || job.page_id || "") +
+						" — " +
+						(job.lifecycle_status || "")
+				)
+			);
+			if (job.error_summary) {
+				row.append(
+					$('<div class="text-muted"></div>').text(job.error_summary)
+				);
+			}
+			if (job.lifecycle_status === "failed_retryable") {
+				var resume = $(
+					'<button type="button" class="btn btn-xs btn-default" style="margin-top:0.35rem;"></button>'
+				).text(__("Retry / Resume"));
+				resume.on("click", function () {
+					frappe.call({
+						method:
+							"meta_omnichannel.onboarding.facebook_account_deletion.resume_facebook_account_deletion",
+						args: { job_name: job.name },
+						freeze: true,
+						freeze_message: __("Resuming deletion…"),
+						callback: function () {
+							sf.loadConnectedAccounts(frm, { force: true });
+							sf.loadDeletionJobs(frm);
+						},
+					});
+				});
+				row.append(resume);
+			}
+			wrap.append(row);
+		});
 	};
 
 	sf.showConnectionDetails = function (row) {

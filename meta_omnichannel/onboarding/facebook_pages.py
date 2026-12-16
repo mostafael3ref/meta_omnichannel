@@ -713,7 +713,9 @@ def confirm_facebook_page(
 		page_name = str(connected.get("page_name") or page_meta.get("name") or "").strip()
 
 		try:
-			channel_name = _ensure_facebook_channel(page_id, page_name)
+			channel_name = _ensure_facebook_channel(
+				page_id, page_name, reactivate=True
+			)
 		except Exception as exc:
 			reconcile_token = _store_reconcile(
 				{
@@ -836,7 +838,9 @@ def retry_facebook_page_channel(reconcile_token: str | None = None) -> dict:
 		return out
 
 	try:
-		channel_name = _ensure_facebook_channel(page_id, page_name or None)
+		channel_name = _ensure_facebook_channel(
+			page_id, page_name or None, reactivate=True
+		)
 	except Exception as exc:
 		return _public_error(
 			error=_("Could not create the Omnichannel Channel. Try again."),

@@ -67,7 +67,9 @@ class TestOutboundSendIdempotency(unittest.TestCase):
 		f.db.rollback = MagicMock()
 		f.db.set_value = MagicMock()
 		f.db.exists = MagicMock(return_value=False)
+		f.get_all = MagicMock(return_value=[])
 		f.db.get_value = MagicMock(return_value=None)
+		f.ValidationError = type("ValidationError", (Exception,), {})
 
 		self.conv = SimpleNamespace(
 			name="CONV-1",
@@ -80,6 +82,14 @@ class TestOutboundSendIdempotency(unittest.TestCase):
 
 		self.adapter = MagicMock()
 		self.adapter.send_text.return_value = {"message_id": "mid-1"}
+		self._block_patch = patch(
+			"meta_omnichannel.onboarding.facebook_account_deletion.facebook_page_write_blocked",
+			return_value=False,
+		)
+		self._block_patch.start()
+
+	def tearDown(self):
+		self._block_patch.stop()
 
 	def _get_doc(self, arg, name=None):
 		if arg == "Omnichannel Conversation" or (

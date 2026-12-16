@@ -59,11 +59,21 @@ class TestInboundConversationMetadata(unittest.TestCase):
 		self.frappe.get_doc.reset_mock()
 		self.frappe.db.get_value.side_effect = None
 		self.frappe.db.get_value.return_value = None
+		self.frappe.db.exists = MagicMock(return_value=False)
+		self.frappe.get_all = MagicMock(return_value=[])
 		self.frappe.db.count.return_value = 0
 		self.frappe.db.sql.return_value = None
 		doc = MagicMock()
 		doc.name = "MSG-NEW"
 		self.frappe.get_doc.return_value = doc
+		self._block_patch = patch(
+			"meta_omnichannel.onboarding.facebook_account_deletion.facebook_page_write_blocked",
+			return_value=False,
+		)
+		self._block_patch.start()
+
+	def tearDown(self):
+		self._block_patch.stop()
 
 	def _upsert_inbound(self, message_id: str, timestamp, *, count_unread=False, watermark=None):
 		return self.sync.upsert_message_from_connector(
@@ -229,10 +239,13 @@ class TestInboundConversationMetadata(unittest.TestCase):
 		)
 		self.frappe.get_doc.return_value = conv
 		self.frappe.db.count.return_value = 0
-		self.frappe.db.get_value.return_value = SimpleNamespace(
-			last_inbound_at=None,
-			last_message_at=None,
-		)
+
+		def _get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+			if doctype == "Omnichannel Channel":
+				return SimpleNamespace(status="Connected", is_enabled=1)
+			return SimpleNamespace(last_inbound_at=None, last_message_at=None)
+
+		self.frappe.db.get_value.side_effect = _get_value
 
 		adapter = MagicMock()
 		adapter.get_messages.return_value = {
@@ -271,10 +284,16 @@ class TestInboundConversationMetadata(unittest.TestCase):
 		self.frappe.get_doc.return_value = conv
 		self.frappe.db.count.return_value = 5
 		watermark = datetime(2026, 11, 18, 12, 0, 0)
-		self.frappe.db.get_value.return_value = SimpleNamespace(
-			last_inbound_at=watermark,
-			last_message_at=datetime(2026, 11, 18, 11, 0, 0),
-		)
+
+		def _get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+			if doctype == "Omnichannel Channel":
+				return SimpleNamespace(status="Connected", is_enabled=1)
+			return SimpleNamespace(
+				last_inbound_at=watermark,
+				last_message_at=datetime(2026, 11, 18, 11, 0, 0),
+			)
+
+		self.frappe.db.get_value.side_effect = _get_value
 
 		adapter = MagicMock()
 		adapter.get_messages.return_value = {

@@ -163,8 +163,15 @@ class TestFacebookInboundNotifications(unittest.TestCase):
 		self.frappe.db.get_value.side_effect = None
 		self.frappe.db.get_value.return_value = "CHAN-FB-1"
 		self.frappe.db.set_value = MagicMock()
+		self.frappe.db.exists = MagicMock(return_value=False)
+		self.frappe.get_all = MagicMock(return_value=[])
 		self.frappe.get_doc.reset_mock()
 		self.headers: dict[str, str] = {}
+		self._block_patch = patch(
+			"meta_omnichannel.onboarding.facebook_account_deletion.facebook_page_write_blocked",
+			return_value=False,
+		)
+		self._block_patch.start()
 
 		def _hdr(name):
 			for k, v in self.headers.items():
@@ -175,6 +182,9 @@ class TestFacebookInboundNotifications(unittest.TestCase):
 		self.frappe.get_request_header.side_effect = _hdr
 		pwd = sys.modules["frappe.utils.password"]
 		pwd.get_decrypted_password.return_value = SECRET
+
+	def tearDown(self):
+		self._block_patch.stop()
 
 	def _payload(self, **overrides) -> dict:
 		base = {

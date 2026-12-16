@@ -285,6 +285,17 @@ def resolve_conversation_for_notification(page_id: str, sender_id: str) -> str:
 			status=400,
 		)
 
+	from meta_omnichannel.onboarding.facebook_account_deletion import (
+		facebook_page_write_blocked,
+	)
+
+	if facebook_page_write_blocked(page_id):
+		raise InboundNotificationError(
+			"deletion_in_progress",
+			"Facebook Page has a permanent deletion in progress",
+			status=409,
+		)
+
 	key = thread_key(page_id, sender_id)
 	existing = frappe.db.get_value(
 		"Omnichannel Conversation",

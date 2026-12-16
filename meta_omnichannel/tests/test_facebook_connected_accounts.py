@@ -98,6 +98,7 @@ def _install_fake_frappe() -> MagicMock:
 	frappe._ = lambda x: x
 	frappe.session.user = "Administrator"
 	frappe.db = MagicMock()
+	frappe.db.exists = MagicMock(return_value=False)
 	frappe.get_all = MagicMock(return_value=[])
 	frappe.get_roles = MagicMock(return_value=["System Manager"])
 	frappe._redis_cache = RedisCompatibleCache()
@@ -216,18 +217,23 @@ class TestFacebookConnectedAccountsService(unittest.TestCase):
 		self.frappe.get_single.return_value = settings
 		self.frappe.db.get_value.side_effect = None
 		self.frappe.db.get_value.return_value = None
+		self.frappe.db.exists.side_effect = None
+		self.frappe.db.exists.return_value = False
+		self.frappe.get_all.return_value = []
 		self.frappe.db.set_value.reset_mock(side_effect=True, return_value=True)
 		self.frappe.db.set_value.side_effect = None
 		self.frappe.db.set_value.return_value = None
 		self.frappe.db.commit = MagicMock()
 
 		import meta_omnichannel.meta_connectors.permissions as permissions
+		import meta_omnichannel.onboarding.facebook_account_deletion as deletion
 		import meta_omnichannel.onboarding.facebook_accounts as accounts
 		import meta_omnichannel.onboarding.facebook_pages as pages
 		import meta_omnichannel.onboarding.service as service
 
 		importlib.reload(permissions)
 		importlib.reload(service)
+		importlib.reload(deletion)
 		importlib.reload(pages)
 		importlib.reload(accounts)
 		self.accounts = accounts
@@ -691,17 +697,22 @@ class TestStaleReconcileRace(unittest.TestCase):
 			is_enabled=1,
 			external_account_id="111",
 		)
+		self.frappe.db.exists.side_effect = None
+		self.frappe.db.exists.return_value = False
+		self.frappe.get_all.return_value = []
 		self.frappe.db.set_value.reset_mock(side_effect=True, return_value=True)
 		self.frappe.db.set_value.side_effect = None
 		self.frappe.db.commit = MagicMock()
 
 		import meta_omnichannel.meta_connectors.permissions as permissions
+		import meta_omnichannel.onboarding.facebook_account_deletion as deletion
 		import meta_omnichannel.onboarding.facebook_accounts as accounts
 		import meta_omnichannel.onboarding.facebook_pages as pages
 		import meta_omnichannel.onboarding.service as service
 
 		importlib.reload(permissions)
 		importlib.reload(service)
+		importlib.reload(deletion)
 		importlib.reload(pages)
 		importlib.reload(accounts)
 		self.accounts = accounts
@@ -1114,17 +1125,22 @@ class TestDisconnectConfirmIncident(unittest.TestCase):
 			is_enabled=1,
 			external_account_id="9001",
 		)
+		self.frappe.db.exists.side_effect = None
+		self.frappe.db.exists.return_value = False
+		self.frappe.get_all.return_value = []
 		self.frappe.db.set_value.reset_mock(side_effect=True, return_value=True)
 		self.frappe.db.set_value.side_effect = None
 		self.frappe.db.commit = MagicMock()
 
 		import meta_omnichannel.meta_connectors.permissions as permissions
+		import meta_omnichannel.onboarding.facebook_account_deletion as deletion
 		import meta_omnichannel.onboarding.facebook_accounts as accounts
 		import meta_omnichannel.onboarding.facebook_pages as pages
 		import meta_omnichannel.onboarding.service as service
 
 		importlib.reload(permissions)
 		importlib.reload(service)
+		importlib.reload(deletion)
 		importlib.reload(pages)
 		importlib.reload(accounts)
 		self.accounts = accounts
@@ -1355,6 +1371,8 @@ class TestConnectedAccountsUiSource(unittest.TestCase):
 		self.assertIn("reconcile_facebook_connections", src)
 		self.assertIn("Sync Connection Status", src)
 		self.assertIn("confirmSyncConnectionStatus", src)
+		self.assertIn("Delete Account & Data", src)
+		self.assertIn("preview_facebook_account_deletion", src)
 		self.assertIn("runConnectMetaAccount({ page_id:", src)
 		self.assertIn("Connect Facebook", src)
 		self.assertIn("Connect Instagram", src)

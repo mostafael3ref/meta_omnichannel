@@ -38,7 +38,24 @@ PAGES_LIST_PATH = "/api/facebook/pages/list"
 PAGES_CONNECT_PATH = "/api/facebook/pages/connect"
 PAGES_CONNECTIONS_PATH = "/api/facebook/pages/connections"
 PAGES_DISCONNECT_PATH = "/api/facebook/pages/disconnect"
+PAGES_DELETE_PREVIEW_PATH = "/api/facebook/pages/delete/preview"
+PAGES_DELETE_PATH = "/api/facebook/pages/delete"
+PAGES_DELETE_OPERATION_PATH = "/api/facebook/pages/delete/operation"
+PAGES_DELETE_COMPLETE_PATH = "/api/facebook/pages/delete/complete"
 MESSAGING_TASK = "MESSAGING"
+
+DELETION_LIFECYCLE_STATUSES = frozenset(
+	{
+		"confirmed",
+		"connector_purged",
+		"local_purge_pending",
+		"local_purge_committed",
+		"file_cleanup_pending",
+		"completion_pending",
+		"completed",
+		"failed_retryable",
+	}
+)
 
 CONNECTION_STATUSES = frozenset({"active", "revoked", "paused"})
 WEBHOOK_STATUSES = frozenset({"unknown", "unsubscribed", "failed", "subscribed"})
@@ -166,6 +183,10 @@ def _raise_for_status(
 		)
 	if status_code == 429:
 		raise ConnectorRateLimitError(f"{context}: rate limited (HTTP 429){suffix}")
+	if status_code == 503:
+		raise ConnectorServerError(
+			f"{context}: unsafe or unavailable (HTTP 503){suffix}"
+		)
 	if 500 <= status_code <= 599:
 		raise ConnectorServerError(f"{context}: server error (HTTP {status_code}){suffix}")
 	raise ConnectorError(f"{context}: unexpected HTTP {status_code}{suffix}")
@@ -489,6 +510,124 @@ def normalize_page_disconnect_payload(data: Any, *, context: str) -> dict[str, A
 	}
 
 
+def _optional_count_object(raw: Any) -> dict[str, int]:
+	"""Sanitize Connector deletion count maps (integers only)."""
+	if not isinstance(raw, dict):
+		return {}
+	out: dict[str, int] = {}
+	for key, value in raw.items():
+		label = str(key or "").strip()
+		if not label or len(label) > 64:
+			continue
+		try:
+			out[label] = max(0, int(value))
+		except (TypeError, ValueError):
+			continue
+	return out
+
+
+def normalize_page_delete_preview_payload(data: Any, *, context: str) -> dict[str, Any]:
+	"""Map Connector permanent-delete preview. Never accepts tokens in browser payloads."""
+	payload = _require_object(data, context=context)
+	_reject_secret_fields(payload, context=context)
+	tenant_id = _require_nonempty_str(payload, "tenant_id", context=context)
+	provider = (_require_nonempty_str(payload, "provider", context=context)).lower()
+	if provider != PROVIDER_FACEBOOK:
+		raise ConnectorError(f"{context}: unexpected provider")
+	page_id = _require_nonempty_str(payload, "page_id", context=context)
+	confirmation_token = _require_nonempty_str(
+		payload, "confirmation_token", context=context
+	)
+	generation = _optional_str(payload, "generation") or _optional_str(
+		payload, "connector_generation"
+	)
+	expires_in = _optional_int(payload, "expires_in")
+	if expires_in is None:
+		expires_in = _optional_int(payload, "confirmation_ttl_sec")
+	if expires_in is None:
+		expires_in = 900
+	counts = _optional_count_object(
+		payload.get("counts") or payload.get("deletion_counts") or {}
+	)
+	return {
+		"tenant_id": tenant_id,
+		"provider": provider,
+		"page_id": page_id,
+		"page_name": _optional_str(payload, "page_name"),
+		"confirmation_token": confirmation_token,
+		"generation": generation,
+		"expires_in": max(1, min(int(expires_in), 3600)),
+		"counts": counts,
+		"lifecycle_status": _optional_str(payload, "lifecycle_status"),
+	}
+
+
+def normalize_page_delete_payload(data: Any, *, context: str) -> dict[str, Any]:
+	"""Map Connector permanent-delete start response."""
+	payload = _require_object(data, context=context)
+	_reject_secret_fields(payload, context=context)
+	tenant_id = _require_nonempty_str(payload, "tenant_id", context=context)
+	provider = (_require_nonempty_str(payload, "provider", context=context)).lower()
+	if provider != PROVIDER_FACEBOOK:
+		raise ConnectorError(f"{context}: unexpected provider")
+	page_id = _require_nonempty_str(payload, "page_id", context=context)
+	deletion_operation_id = _require_nonempty_str(
+		payload, "deletion_operation_id", context=context
+	)
+	lifecycle = (
+		_optional_str(payload, "lifecycle_status") or "connector_purged"
+	).strip().lower()
+	if lifecycle not in DELETION_LIFECYCLE_STATUSES and lifecycle != "connector_purged":
+		lifecycle = "connector_purged"
+	return {
+		"tenant_id": tenant_id,
+		"provider": provider,
+		"page_id": page_id,
+		"deletion_operation_id": deletion_operation_id,
+		"lifecycle_status": lifecycle,
+		"generation": _optional_str(payload, "generation")
+		or _optional_str(payload, "connector_generation"),
+		"cross_system_complete": bool(
+			_optional_bool(payload, "cross_system_complete") or False
+		),
+		"reconnect_allowed": bool(_optional_bool(payload, "reconnect_allowed") or False),
+		"counts": _optional_count_object(
+			payload.get("counts") or payload.get("deletion_counts") or {}
+		),
+	}
+
+
+def normalize_page_delete_operation_payload(data: Any, *, context: str) -> dict[str, Any]:
+	"""Map Connector deletion operation status (recovery)."""
+	payload = _require_object(data, context=context)
+	_reject_secret_fields(payload, context=context)
+	tenant_id = _require_nonempty_str(payload, "tenant_id", context=context)
+	provider = (_require_nonempty_str(payload, "provider", context=context)).lower()
+	if provider != PROVIDER_FACEBOOK:
+		raise ConnectorError(f"{context}: unexpected provider")
+	page_id = _require_nonempty_str(payload, "page_id", context=context)
+	deletion_operation_id = _require_nonempty_str(
+		payload, "deletion_operation_id", context=context
+	)
+	lifecycle = (_optional_str(payload, "lifecycle_status") or "").strip().lower()
+	return {
+		"tenant_id": tenant_id,
+		"provider": provider,
+		"page_id": page_id,
+		"deletion_operation_id": deletion_operation_id,
+		"lifecycle_status": lifecycle,
+		"generation": _optional_str(payload, "generation")
+		or _optional_str(payload, "connector_generation"),
+		"cross_system_complete": bool(
+			_optional_bool(payload, "cross_system_complete") or False
+		),
+		"reconnect_allowed": bool(_optional_bool(payload, "reconnect_allowed") or False),
+		"counts": _optional_count_object(
+			payload.get("counts") or payload.get("deletion_counts") or {}
+		),
+	}
+
+
 def normalize_page_connect_payload(data: Any, *, context: str) -> dict[str, Any]:
 	"""Map Connector pages/connect JSON. Never accepts tokens.
 
@@ -693,4 +832,108 @@ class FacebookOAuthConnector:
 		)
 		return normalize_page_disconnect_payload(
 			data or {}, context="disconnect_facebook_page"
+		)
+
+	def preview_page_delete(self, *, page_id: str) -> dict[str, Any]:
+		"""POST pages/delete/preview — counts + short-lived confirmation token."""
+		page_id = (page_id or "").strip()
+		if not page_id:
+			raise ConnectorError("preview_facebook_page_delete: page_id is required")
+		response = self.client.request(
+			"POST",
+			PAGES_DELETE_PREVIEW_PATH,
+			json_body={"page_id": page_id},
+		)
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code,
+			context="preview_facebook_page_delete",
+			response_json=data,
+		)
+		return normalize_page_delete_preview_payload(
+			data or {}, context="preview_facebook_page_delete"
+		)
+
+	def delete_page(
+		self, *, page_id: str, confirmation_token: str
+	) -> dict[str, Any]:
+		"""POST pages/delete — permanent Connector purge (confirm + token)."""
+		page_id = (page_id or "").strip()
+		token = (confirmation_token or "").strip()
+		if not page_id:
+			raise ConnectorError("delete_facebook_page: page_id is required")
+		if not token:
+			raise ConnectorError("delete_facebook_page: confirmation_token is required")
+		response = self.client.request(
+			"POST",
+			PAGES_DELETE_PATH,
+			json_body={
+				"page_id": page_id,
+				"confirm": True,
+				"confirmation_token": token,
+			},
+		)
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code,
+			context="delete_facebook_page",
+			response_json=data,
+		)
+		return normalize_page_delete_payload(
+			data or {}, context="delete_facebook_page"
+		)
+
+	def get_page_delete_operation(
+		self,
+		*,
+		page_id: str | None = None,
+		deletion_operation_id: str | None = None,
+	) -> dict[str, Any]:
+		"""GET pages/delete/operation — recover Connector deletion state."""
+		page_id = (page_id or "").strip() or None
+		op_id = (deletion_operation_id or "").strip() or None
+		if not page_id and not op_id:
+			raise ConnectorError(
+				"get_facebook_page_delete_operation: page_id or deletion_operation_id required"
+			)
+		params: dict[str, str] = {}
+		if page_id:
+			params["page_id"] = page_id
+		if op_id:
+			params["deletion_operation_id"] = op_id
+		response = self.client.request(
+			"GET",
+			PAGES_DELETE_OPERATION_PATH,
+			params=params,
+		)
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code,
+			context="get_facebook_page_delete_operation",
+			response_json=data,
+		)
+		return normalize_page_delete_operation_payload(
+			data or {}, context="get_facebook_page_delete_operation"
+		)
+
+	def complete_page_delete(self, *, deletion_operation_id: str) -> dict[str, Any]:
+		"""POST pages/delete/complete — acknowledge ERPNext local purge done."""
+		op_id = (deletion_operation_id or "").strip()
+		if not op_id:
+			raise ConnectorError(
+				"complete_facebook_page_delete: deletion_operation_id is required"
+			)
+		response = self.client.request(
+			"POST",
+			PAGES_DELETE_COMPLETE_PATH,
+			json_body={"deletion_operation_id": op_id, "confirm": True},
+		)
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code,
+			context="complete_facebook_page_delete",
+			response_json=data,
+		)
+		return normalize_page_delete_operation_payload(
+			data or {}, context="complete_facebook_page_delete"
 		)
