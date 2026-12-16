@@ -46,6 +46,24 @@ ATTACHMENT_CHILD = "Omnichannel Message Attachment"
 NOTE_DOCTYPE = "Omnichannel Note"
 SYNC_LOG_DOCTYPE = "Omnichannel Sync Log"
 
+# DocType Select options are Title Case (matches Omnichannel Channel.provider).
+# Connector HTTP payloads continue to use lowercase PROVIDER_FACEBOOK ("facebook").
+DOCTYPE_PROVIDER_FACEBOOK = "Facebook"
+DOCTYPE_PROVIDER_OPTIONS = frozenset({"Facebook", "Instagram", "WhatsApp"})
+
+
+def _connector_provider_is_facebook(value: Any) -> bool:
+	"""True when a Connector/preview provider string means Facebook."""
+	return str(value or "").strip().lower() == PROVIDER_FACEBOOK
+
+
+def _doctype_provider_facebook() -> str:
+	"""Canonical Omnichannel Account Deletion Job.provider Select value."""
+	provider = str(DOCTYPE_PROVIDER_FACEBOOK or "").strip()
+	if provider not in DOCTYPE_PROVIDER_OPTIONS:
+		raise ValueError(f"Invalid DocType provider {provider!r}")
+	return provider
+
 ACTIVE_JOB_STATUSES = frozenset(
 	{
 		"confirmed",
@@ -99,7 +117,7 @@ def page_has_active_deletion_job(page_id: str, *, tenant_id: str | None = None) 
 	if not page_id:
 		return False
 	filters: dict[str, Any] = {
-		"provider": PROVIDER_FACEBOOK,
+		"provider": _doctype_provider_facebook(),
 		"page_id": page_id,
 		"lifecycle_status": ["in", list(ACTIVE_JOB_STATUSES)],
 	}
@@ -124,7 +142,7 @@ def get_active_deletion_job(page_id: str) -> dict[str, Any] | None:
 	rows = frappe.get_all(
 		JOB_DOCTYPE,
 		filters={
-			"provider": PROVIDER_FACEBOOK,
+			"provider": _doctype_provider_facebook(),
 			"page_id": page_id,
 			"lifecycle_status": ["in", list(ACTIVE_JOB_STATUSES)],
 		},
@@ -366,7 +384,7 @@ def list_facebook_account_deletion_jobs() -> dict:
 	"""Admin read of pending/recent permanent deletion jobs (inventory-independent)."""
 	ensure_omnichannel_admin()
 	tenant_id = _settings_tenant_id()
-	filters: dict[str, Any] = {"provider": PROVIDER_FACEBOOK}
+	filters: dict[str, Any] = {"provider": _doctype_provider_facebook()}
 	if tenant_id:
 		filters["tenant_id"] = tenant_id
 	rows = frappe.get_all(
@@ -473,7 +491,9 @@ def preview_facebook_account_deletion(page_id: str | None = None) -> dict:
 	binding = {
 		"user": frappe.session.user,
 		"tenant_id": tenant_id,
-		"provider": PROVIDER_FACEBOOK,
+		# Store DocType-canonical provider so confirm → job insert never uses
+		# Connector lowercase "facebook" against the Select field.
+		"provider": _doctype_provider_facebook(),
 		"page_id": page_id,
 		"page_name": page_name,
 		"channel_name": channel_name,
@@ -556,7 +576,7 @@ def confirm_facebook_account_deletion(
 			error=_("Deletion preview Page mismatch."),
 			error_code="preview_page_mismatch",
 		)
-	if str(binding.get("provider") or "").lower() != PROVIDER_FACEBOOK:
+	if not _connector_provider_is_facebook(binding.get("provider")):
 		return _public_error(
 			error=_("Deletion preview provider mismatch."),
 			error_code="preview_provider_mismatch",
@@ -602,11 +622,18 @@ def confirm_facebook_account_deletion(
 		)
 
 	local_operation_id = secrets.token_hex(16)
+	job_provider = _doctype_provider_facebook()
+	if job_provider not in DOCTYPE_PROVIDER_OPTIONS:
+		return _public_error(
+			error=_("Invalid deletion job provider."),
+			error_code="invalid_provider",
+			extra={"page_id": page_id},
+		)
 	job = frappe.get_doc(
 		{
 			"doctype": JOB_DOCTYPE,
 			"tenant_id": tenant_id,
-			"provider": PROVIDER_FACEBOOK,
+			"provider": job_provider,
 			"page_id": page_id,
 			"page_name": expected_name,
 			"channel_name": channel.name,
@@ -622,7 +649,26 @@ def confirm_facebook_account_deletion(
 			"started_at": now_datetime(),
 		}
 	)
-	job.insert(ignore_permissions=True)
+	try:
+		job.insert(ignore_permissions=True)
+	except Exception as exc:
+		# Never call Connector delete if the durable job cannot be persisted.
+		frappe.db.rollback()
+		_delete_preview_binding(preview_ref)
+		msg = str(exc)
+		if "provider" in msg.lower() and (
+			"facebook" in msg.lower() or "should be one of" in msg.lower()
+		):
+			return _public_error(
+				error=_("Deletion job provider validation failed. No Connector purge was started."),
+				error_code="provider_validation_failed",
+				extra={"page_id": page_id, "retryable": True},
+			)
+		return _public_error(
+			error=_("Could not create the deletion job. No Connector purge was started."),
+			error_code="job_insert_failed",
+			extra={"page_id": page_id, "retryable": True},
+		)
 	frappe.db.commit()
 	_delete_preview_binding(preview_ref)
 

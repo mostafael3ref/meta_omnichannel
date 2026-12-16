@@ -602,53 +602,150 @@ frappe.provide("meta_omnichannel.settings_form");
 		});
 	};
 
+	sf.connectorDeletionCountLabel = function (key) {
+		var map = {
+			webhook_events: __("Webhook Events"),
+			webhook_event: __("Webhook Events"),
+			notification_outbox: __("Notification Outbox"),
+			notifications_outbox: __("Notification Outbox"),
+			outbound_messages: __("Outbound Messages"),
+			outbound: __("Outbound Messages"),
+			customer_profiles: __("Customer Profiles"),
+			profiles: __("Customer Profiles"),
+			page_tokens: __("Page Tokens"),
+			tokens: __("Page Tokens"),
+			meta_accounts: __("Meta Accounts"),
+			asset_subscriptions: __("Asset Subscriptions"),
+			subscriptions: __("Asset Subscriptions"),
+		};
+		var normalized = String(key || "")
+			.trim()
+			.toLowerCase()
+			.replace(/[\s-]+/g, "_");
+		if (map[normalized]) {
+			return map[normalized];
+		}
+		return String(key || "")
+			.replace(/_/g, " ")
+			.replace(/\b\w/g, function (ch) {
+				return ch.toUpperCase();
+			});
+	};
+
+	sf.renderConnectorDeletionCounts = function (remote) {
+		var counts = remote && typeof remote === "object" ? remote : {};
+		var preferred = [
+			"webhook_events",
+			"notification_outbox",
+			"outbound_messages",
+			"customer_profiles",
+			"page_tokens",
+			"meta_accounts",
+			"asset_subscriptions",
+		];
+		var seen = {};
+		var rows = [];
+		preferred.forEach(function (key) {
+			if (Object.prototype.hasOwnProperty.call(counts, key)) {
+				seen[key] = true;
+				rows.push({
+					label: sf.connectorDeletionCountLabel(key),
+					value: counts[key],
+				});
+			}
+		});
+		Object.keys(counts).forEach(function (key) {
+			if (seen[key]) {
+				return;
+			}
+			rows.push({
+				label: sf.connectorDeletionCountLabel(key),
+				value: counts[key],
+			});
+		});
+		if (!rows.length) {
+			return (
+				"<p class=\"text-muted\" style=\"margin: 0.5rem 0 0;\">" +
+				sf.escape(__("No Connector scoped records reported for this Page.")) +
+				"</p>"
+			);
+		}
+		var html =
+			'<table class="table table-bordered table-condensed" style="width:100%;margin:0.5rem 0 0;table-layout:fixed;">' +
+			"<thead><tr><th style=\"width:70%\">" +
+			sf.escape(__("Connector data")) +
+			"</th><th style=\"width:30%;text-align:right\">" +
+			sf.escape(__("Count")) +
+			"</th></tr></thead><tbody>";
+		rows.forEach(function (row) {
+			html +=
+				"<tr><td style=\"word-break:break-word;\">" +
+				sf.escape(row.label) +
+				"</td><td style=\"text-align:right;white-space:nowrap;\">" +
+				sf.escape(String(row.value == null ? 0 : row.value)) +
+				"</td></tr>";
+		});
+		html += "</tbody></table>";
+		return html;
+	};
+
 	sf.showAccountDeletionPreview = function (frm, preview) {
 		var local = preview.local_counts || {};
 		var remote = preview.connector_counts || {};
 		var html =
+			'<div class="mo-delete-preview" style="max-width:100%;overflow-x:hidden;word-break:break-word;">' +
 			"<p><strong>" +
 			sf.escape(__("Page")) +
 			":</strong> " +
 			sf.escape(preview.page_name || preview.page_id) +
 			"</p>" +
-			"<p>" +
+			'<p class="text-danger"><strong>' +
 			sf.escape(
 				__(
-					"This permanently deletes the Facebook Channel and its exclusive ERPNext conversations, messages, notes, and attachments. Disconnect keeps history; this does not."
+					"Permanent deletion warning: this removes the Facebook Channel and its exclusive ERPNext conversations, messages, notes, and attachments. Disconnect keeps history; this does not."
 				)
 			) +
-			"</p>" +
+			"</strong></p>" +
+			"<p><strong>" +
+			sf.escape(__("Local ERPNext records")) +
+			"</strong></p>" +
 			"<ul>" +
 			"<li>" +
-			sf.escape(__("Local conversations")) +
+			sf.escape(__("Conversations")) +
 			": " +
 			sf.escape(String(local.conversations || 0)) +
 			"</li>" +
 			"<li>" +
-			sf.escape(__("Local messages")) +
+			sf.escape(__("Messages")) +
 			": " +
 			sf.escape(String(local.messages || 0)) +
 			"</li>" +
 			"<li>" +
-			sf.escape(__("Local notes")) +
+			sf.escape(__("Notes")) +
 			": " +
 			sf.escape(String(local.notes || 0)) +
 			"</li>" +
 			"<li>" +
-			sf.escape(__("Local attachments")) +
+			sf.escape(__("Attachments")) +
 			": " +
 			sf.escape(String(local.attachments || 0)) +
 			"</li>" +
-			"<li>" +
-			sf.escape(__("Connector records")) +
-			": " +
-			sf.escape(JSON.stringify(remote)) +
-			"</li>" +
 			"</ul>" +
+			"<p><strong>" +
+			sf.escape(__("Connector records to delete")) +
+			"</strong></p>" +
+			sf.renderConnectorDeletionCounts(remote) +
 			"<p>" +
 			sf.escape(
 				__(
-					"Manually linked Contacts and all CRM Leads are preserved. Original Messenger messages are not deleted from Meta."
+					"Shared files and physical storage used by other documents are preserved. Manually linked Contacts and all CRM Leads are preserved."
+				)
+			) +
+			"</p>" +
+			"<p>" +
+			sf.escape(
+				__(
+					"Original Messenger messages are not deleted from Meta. Connector backup retention is separate from this action."
 				)
 			) +
 			"</p>" +
@@ -656,7 +753,7 @@ frappe.provide("meta_omnichannel.settings_form");
 			sf.escape(__("Type the Page name to confirm permanent deletion:")) +
 			"</strong> " +
 			sf.escape(preview.typed_confirmation_required || "") +
-			"</p>";
+			"</p></div>";
 
 		var d = new frappe.ui.Dialog({
 			title: __("Delete Account & Data"),
