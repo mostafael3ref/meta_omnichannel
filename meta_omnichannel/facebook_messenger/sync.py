@@ -166,24 +166,29 @@ def _ensure_facebook_channel(page_id: str, page_name: str | None = None) -> str:
 	existing = frappe.db.get_value(
 		"Omnichannel Channel",
 		{"provider": PROVIDER, "external_account_id": page_id},
-		["name", "channel_name", "external_account_name"],
+		["name", "channel_name", "external_account_name", "status", "is_enabled"],
 		as_dict=True,
 	)
 	if existing:
 		cleaned = str(page_name or "").strip()
+		patch: dict[str, Any] = {}
 		if cleaned:
-			patch: dict[str, Any] = {}
 			if (existing.channel_name or "") != cleaned:
 				patch["channel_name"] = cleaned
 			if (existing.external_account_name or "") != cleaned:
 				patch["external_account_name"] = cleaned
-			if patch:
-				frappe.db.set_value(
-					"Omnichannel Channel",
-					existing.name,
-					patch,
-					update_modified=False,
-				)
+		# Reactivate the same Channel identity after reconnect (never duplicate).
+		if (existing.status or "") != "Connected":
+			patch["status"] = "Connected"
+		if not cint(existing.is_enabled):
+			patch["is_enabled"] = 1
+		if patch:
+			frappe.db.set_value(
+				"Omnichannel Channel",
+				existing.name,
+				patch,
+				update_modified=False,
+			)
 		return existing.name
 	doc = frappe.get_doc(
 		{

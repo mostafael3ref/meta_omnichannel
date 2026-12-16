@@ -261,13 +261,14 @@
 		actionsEl.appendChild(retry);
 	}
 
-	function renderPages(pages) {
+	function renderPages(pages, intendedPageId) {
 		if (!listEl || !actionsEl) {
 			return;
 		}
 		listEl.style.display = "block";
 		listEl.innerHTML = "";
 		actionsEl.innerHTML = "";
+		intendedPageId = intendedPageId ? String(intendedPageId) : "";
 		(pages || []).forEach(function (page) {
 			var row = document.createElement("label");
 			row.style.display = "block";
@@ -275,10 +276,14 @@
 			var linkedNote = page.already_linked
 				? " (" + t("already linked") + ")"
 				: "";
+			var checked =
+				intendedPageId && String(page.id) === intendedPageId ? " checked" : "";
 			row.innerHTML =
 				'<input type="radio" name="fb_page_pick" value="' +
 				escapeHtml(page.id) +
-				'" style="margin-right: 0.5rem;" />' +
+				'" style="margin-right: 0.5rem;"' +
+				checked +
+				" />" +
 				"<strong>" +
 				escapeHtml(page.name) +
 				"</strong> <code>" +
@@ -290,7 +295,9 @@
 		var btn = document.createElement("button");
 		btn.type = "button";
 		btn.className = "btn btn-primary btn-sm";
-		btn.textContent = t("Connect Selected Page");
+		btn.textContent = intendedPageId
+			? t("Reconnect Selected Page")
+			: t("Connect Selected Page");
 		btn.addEventListener("click", function () {
 			var selected = listEl.querySelector('input[name="fb_page_pick"]:checked');
 			if (!selected) {
@@ -499,7 +506,11 @@
 				busy = false;
 				selectionToken = (payload && payload.selection_token) || null;
 				if (!payload || !payload.ok) {
-					setPhase(t("Connection failed"));
+					if (payload && payload.error_code === "intended_page_missing") {
+						setPhase(t("Reconnect page missing"));
+					} else {
+						setPhase(t("Connection failed"));
+					}
 					setStatus(
 						"danger",
 						escapeHtml(
@@ -521,8 +532,12 @@
 					);
 					return;
 				}
-				setPhase(t("Select or confirm page"));
-				renderPages(payload.pages || []);
+				setPhase(
+					payload.intended_page_id
+						? t("Confirm reconnect page")
+						: t("Select or confirm page")
+				);
+				renderPages(payload.pages || [], payload.intended_page_id || null);
 			})
 			.catch(function (err) {
 				busy = false;

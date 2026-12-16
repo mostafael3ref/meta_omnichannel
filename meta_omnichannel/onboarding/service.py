@@ -106,15 +106,23 @@ def _bind_oauth_session(
 	user: str,
 	tenant_id: str,
 	expires_in: Any = None,
+	intended_page_id: str | None = None,
 ) -> int:
-	"""Associate Connector session with the initiating ERPNext admin + tenant."""
+	"""Associate Connector session with the initiating ERPNext admin + tenant.
+
+	Optional ``intended_page_id`` binds a targeted reconnect so discovery/confirm
+	cannot silently connect a different Page.
+	"""
 	ttl = _correlation_ttl_sec(expires_in)
-	owner = {
+	owner: dict[str, Any] = {
 		"user": user,
 		"tenant_id": tenant_id,
 		"provider": PROVIDER_FACEBOOK,
 		"expires_in": ttl,
 	}
+	page_id = str(intended_page_id or "").strip()
+	if page_id:
+		owner["intended_page_id"] = page_id
 	cache = frappe.cache()
 	cache.set_value(
 		_session_owner_cache_key(session_id),
@@ -137,7 +145,15 @@ def _get_bound_owner(session_id: str) -> dict[str, Any] | None:
 	tenant_id = str(raw.get("tenant_id") or "").strip()
 	if not user or not tenant_id:
 		return None
-	return {"user": user, "tenant_id": tenant_id, "provider": PROVIDER_FACEBOOK}
+	out: dict[str, Any] = {
+		"user": user,
+		"tenant_id": tenant_id,
+		"provider": PROVIDER_FACEBOOK,
+	}
+	intended = str(raw.get("intended_page_id") or "").strip()
+	if intended:
+		out["intended_page_id"] = intended
+	return out
 
 
 def _public_authorization_view(payload: dict[str, Any]) -> dict[str, Any]:
@@ -231,12 +247,16 @@ def get_onboarding_status() -> dict:
 	}
 
 
-@frappe.whitelist()
-def begin_meta_connect() -> dict:
+@frappe.whitelist(methods=["POST"])
+def begin_meta_connect(page_id: str | None = None) -> dict:
 	"""Prepare Facebook OAuth via the Connector (empty prepare body).
 
 	Does not expose the Connector API key. Does not create channels.
 	ERPNext return is ready only when Connector ``flow_mode`` is ``erpnext_return``.
+
+	Optional ``page_id`` starts a targeted reconnect: the Page must already
+	exist as a local Facebook Channel and must not be administratively paused
+	on the Connector inventory when inventory is available.
 
 	Field mapping:
 	- Connector ``login_url`` → response ``login_url``
@@ -247,6 +267,16 @@ def begin_meta_connect() -> dict:
 	tenant_id = _settings_tenant_id()
 	if not tenant_id:
 		frappe.throw(_("Connector Tenant ID is required"), frappe.ValidationError)
+
+	intended_page_id = str(page_id or "").strip() or None
+	if intended_page_id:
+		from meta_omnichannel.onboarding.facebook_accounts import (
+			assert_page_reconnect_allowed,
+		)
+
+		gate = assert_page_reconnect_allowed(intended_page_id)
+		if not gate.get("ok"):
+			return gate
 
 	try:
 		oauth = FacebookOAuthConnector()
@@ -316,6 +346,7 @@ def begin_meta_connect() -> dict:
 		user=frappe.session.user,
 		tenant_id=tenant_id,
 		expires_in=expires_in,
+		intended_page_id=intended_page_id,
 	)
 
 	public = _public_authorization_view(
@@ -327,17 +358,24 @@ def begin_meta_connect() -> dict:
 			"commercial_onboarding_ready": False,
 		}
 	)
+	reconnect_note = ""
+	if intended_page_id:
+		reconnect_note = " " + _(
+			"This session is bound to reconnect Facebook Page {0} only."
+		).format(intended_page_id)
 	return {
 		"ok": True,
 		"erpnext_return_ready": True,
 		"login_url": login_url,
 		# Compatibility alias for early 5C.1 consumers — maps from Connector login_url.
 		"authorize_url": login_url,
+		"intended_page_id": intended_page_id,
 		"message": _(
 			"Facebook authorization prepared. Continue with the Connector login URL. "
 			"After Meta authorization you will return to this site. Page connection "
 			"is not performed in this step."
-		),
+		)
+		+ reconnect_note,
 		**public,
 	}
 

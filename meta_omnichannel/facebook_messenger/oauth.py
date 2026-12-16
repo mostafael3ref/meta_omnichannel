@@ -6,6 +6,8 @@ Confirmed Connector routes (base URL must not already include ``/api``):
 - ``GET /api/auth/facebook/authorization`` — authoritative session status
 - ``POST /api/facebook/pages/list`` — discover pages for a verified Facebook user
 - ``POST /api/facebook/pages/connect`` — persist page credentials (not webhook verify)
+- ``GET /api/facebook/pages/connections`` — local-first connected page inventory
+- ``POST /api/facebook/pages/disconnect`` — revoke a connected page
 
 ``flow_mode`` and the tenant return URL are controlled by the Connector
 (feature flag + registered tenant config), not by ERPNext request fields.
@@ -34,7 +36,29 @@ PREPARE_PATH = "/api/auth/facebook/prepare"
 AUTHORIZATION_PATH = "/api/auth/facebook/authorization"
 PAGES_LIST_PATH = "/api/facebook/pages/list"
 PAGES_CONNECT_PATH = "/api/facebook/pages/connect"
+PAGES_CONNECTIONS_PATH = "/api/facebook/pages/connections"
+PAGES_DISCONNECT_PATH = "/api/facebook/pages/disconnect"
 MESSAGING_TASK = "MESSAGING"
+
+CONNECTION_STATUSES = frozenset({"active", "revoked", "paused"})
+WEBHOOK_STATUSES = frozenset({"unknown", "unsubscribed", "failed", "subscribed"})
+TOKEN_HEALTH_VALUES = frozenset({"unknown", "missing", "expired", "unhealthy"})
+REMOTE_UNSUBSCRIBE_STATUSES = frozenset(
+	{
+		"ok",
+		"failed",
+		"skipped",
+		"skipped_shared_instagram",
+		"skipped_stale",
+	}
+)
+SECRET_PAYLOAD_KEYS = (
+	"access_token",
+	"page_access_token",
+	"user_access_token",
+	"token",
+	"api_key",
+)
 
 FLOW_MODE_ERPNEXT_RETURN = "erpnext_return"
 FLOW_MODE_LEGACY = "legacy"
@@ -310,6 +334,21 @@ def _safe_response_json(response: Any) -> Any:
 	return None
 
 
+def _reject_secret_fields(data: dict[str, Any], *, context: str) -> None:
+	for secret_key in SECRET_PAYLOAD_KEYS:
+		if data.get(secret_key):
+			raise ConnectorError(f"{context}: unexpected credential field")
+
+
+def _optional_int(data: dict[str, Any], key: str) -> int | None:
+	if key not in data or data.get(key) is None or data.get(key) == "":
+		return None
+	try:
+		return int(data.get(key))
+	except (TypeError, ValueError):
+		return None
+
+
 def normalize_pages_list_payload(data: Any, *, context: str) -> dict[str, Any]:
 	"""Map Connector pages/list JSON. Never accepts tokens."""
 	payload = _require_object(data, context=context)
@@ -324,16 +363,7 @@ def normalize_pages_list_payload(data: Any, *, context: str) -> dict[str, Any]:
 		item_ctx = f"{context}[{index}]"
 		if not isinstance(item, dict):
 			raise ConnectorError(f"{item_ctx}: page must be an object")
-		# Reject credential leakage fail-closed.
-		for secret_key in (
-			"access_token",
-			"page_access_token",
-			"user_access_token",
-			"token",
-			"api_key",
-		):
-			if item.get(secret_key):
-				raise ConnectorError(f"{item_ctx}: unexpected credential field")
+		_reject_secret_fields(item, context=item_ctx)
 		page_id = _require_nonempty_str(item, "id", context=item_ctx)
 		name = _require_nonempty_str(item, "name", context=item_ctx)
 		tasks_raw = item.get("tasks")
@@ -347,6 +377,118 @@ def normalize_pages_list_payload(data: Any, *, context: str) -> dict[str, Any]:
 	return {"pages": pages}
 
 
+def normalize_connection_item(item: Any, *, context: str) -> dict[str, Any]:
+	"""Map one Connector connections inventory row. Never accepts tokens."""
+	if not isinstance(item, dict):
+		raise ConnectorError(f"{context}: connection must be an object")
+	_reject_secret_fields(item, context=context)
+	page_id = _require_nonempty_str(item, "page_id", context=context)
+	page_name = _require_nonempty_str(item, "page_name", context=context)
+	connection_status = (
+		_optional_str(item, "connection_status") or "active"
+	).strip().lower()
+	if connection_status not in CONNECTION_STATUSES:
+		raise ConnectorError(f"{context}: unsupported connection_status")
+	webhook_status = (_optional_str(item, "webhook_status") or "unknown").strip().lower()
+	if webhook_status not in WEBHOOK_STATUSES:
+		webhook_status = "unknown"
+	token_health = (_optional_str(item, "token_health") or "unknown").strip().lower()
+	if token_health not in TOKEN_HEALTH_VALUES:
+		token_health = "unknown"
+	webhook_verified = _optional_bool(item, "webhook_verified")
+	if webhook_verified is None:
+		webhook_verified = False
+	# Never treat unknown/unsubscribed/failed webhook as verified.
+	if webhook_status != "subscribed":
+		webhook_verified = False
+	reconnection_required = bool(_optional_bool(item, "reconnection_required") or False)
+	reasons_raw = item.get("reconnection_reasons")
+	reasons: list[str] = []
+	if isinstance(reasons_raw, list):
+		reasons = [str(x or "").strip() for x in reasons_raw if str(x or "").strip()]
+	remote_unsubscribe_status = _optional_str(item, "remote_unsubscribe_status")
+	if remote_unsubscribe_status:
+		remote_unsubscribe_status = remote_unsubscribe_status.strip().lower()
+		if remote_unsubscribe_status not in REMOTE_UNSUBSCRIBE_STATUSES:
+			remote_unsubscribe_status = None
+	return {
+		"page_id": page_id,
+		"page_name": page_name,
+		"connection_status": connection_status,
+		"webhook_status": webhook_status,
+		"webhook_verified": bool(webhook_verified),
+		"token_health": token_health,
+		"connected_at": _optional_int(item, "connected_at"),
+		"updated_at": _optional_int(item, "updated_at"),
+		"reconnection_required": reconnection_required,
+		"reconnection_reasons": reasons,
+		"remote_unsubscribe_status": remote_unsubscribe_status,
+		"remote_unsubscribe_error": _optional_str(item, "remote_unsubscribe_error"),
+		"remote_unsubscribe_at": _optional_int(item, "remote_unsubscribe_at"),
+	}
+
+
+def normalize_connections_payload(data: Any, *, context: str) -> dict[str, Any]:
+	"""Map Connector pages/connections inventory JSON. Never accepts tokens."""
+	payload = _require_object(data, context=context)
+	_reject_secret_fields(payload, context=context)
+	tenant_id = _require_nonempty_str(payload, "tenant_id", context=context)
+	provider = (_require_nonempty_str(payload, "provider", context=context)).lower()
+	if provider != PROVIDER_FACEBOOK:
+		raise ConnectorError(f"{context}: unexpected provider")
+	raw = payload.get("connections")
+	if raw is None:
+		raw = []
+	if not isinstance(raw, list):
+		raise ConnectorError(f"{context}: connections must be a list")
+	connections = [
+		normalize_connection_item(item, context=f"{context}[{index}]")
+		for index, item in enumerate(raw)
+	]
+	return {
+		"tenant_id": tenant_id,
+		"provider": provider,
+		"connections": connections,
+	}
+
+
+def normalize_page_disconnect_payload(data: Any, *, context: str) -> dict[str, Any]:
+	"""Map Connector pages/disconnect JSON. Never accepts tokens."""
+	payload = _require_object(data, context=context)
+	_reject_secret_fields(payload, context=context)
+	tenant_id = _require_nonempty_str(payload, "tenant_id", context=context)
+	provider = (_require_nonempty_str(payload, "provider", context=context)).lower()
+	if provider != PROVIDER_FACEBOOK:
+		raise ConnectorError(f"{context}: unexpected provider")
+	page_id = _require_nonempty_str(payload, "page_id", context=context)
+	status = (_require_nonempty_str(payload, "status", context=context)).lower()
+	if status not in CONNECTION_STATUSES:
+		raise ConnectorError(f"{context}: unsupported status")
+	webhook_unsubscribe = (
+		_optional_str(payload, "webhook_unsubscribe") or ""
+	).strip().lower() or None
+	if webhook_unsubscribe and webhook_unsubscribe not in REMOTE_UNSUBSCRIBE_STATUSES:
+		webhook_unsubscribe = "failed"
+	profiles_deleted = _optional_int(payload, "profiles_deleted")
+	if profiles_deleted is None:
+		profiles_deleted = 0
+	idempotent = bool(_optional_bool(payload, "idempotent") or False)
+	instagram_protection = (
+		_optional_str(payload, "instagram_protection") or "none"
+	).strip().lower()
+	return {
+		"tenant_id": tenant_id,
+		"provider": provider,
+		"page_id": page_id,
+		"status": status,
+		"profiles_deleted": max(0, profiles_deleted),
+		"webhook_unsubscribe": webhook_unsubscribe,
+		"webhook_unsubscribe_error": _optional_str(payload, "webhook_unsubscribe_error"),
+		"idempotent": idempotent,
+		"instagram_protection": instagram_protection or "none",
+	}
+
+
 def normalize_page_connect_payload(data: Any, *, context: str) -> dict[str, Any]:
 	"""Map Connector pages/connect JSON. Never accepts tokens.
 
@@ -354,15 +496,7 @@ def normalize_page_connect_payload(data: Any, *, context: str) -> dict[str, Any]
 	webhook fields never count as verified success.
 	"""
 	payload = _require_object(data, context=context)
-	for secret_key in (
-		"access_token",
-		"page_access_token",
-		"user_access_token",
-		"token",
-		"api_key",
-	):
-		if payload.get(secret_key):
-			raise ConnectorError(f"{context}: unexpected credential field")
+	_reject_secret_fields(payload, context=context)
 	tenant_id = _require_nonempty_str(payload, "tenant_id", context=context)
 	provider = (_require_nonempty_str(payload, "provider", context=context)).lower()
 	if provider != PROVIDER_FACEBOOK:
@@ -385,6 +519,9 @@ def normalize_page_connect_payload(data: Any, *, context: str) -> dict[str, Any]
 		if str(item or "").strip()
 	]
 	webhook_error = _optional_str(payload, "webhook_error")
+	profiles_reopened = _optional_int(payload, "profiles_reopened")
+	if profiles_reopened is None:
+		profiles_reopened = 0
 
 	return {
 		"tenant_id": tenant_id,
@@ -396,6 +533,7 @@ def normalize_page_connect_payload(data: Any, *, context: str) -> dict[str, Any]
 		"webhook_verified": bool(webhook_verified),
 		"subscribed_fields": subscribed_fields,
 		"webhook_error": webhook_error,
+		"profiles_reopened": max(0, profiles_reopened),
 	}
 
 
@@ -521,4 +659,38 @@ class FacebookOAuthConnector:
 		)
 		return normalize_page_connect_payload(
 			data or {}, context="connect_facebook_page"
+		)
+
+	def list_connections(self) -> dict[str, Any]:
+		"""GET pages/connections — local-first inventory (no Graph calls)."""
+		response = self.client.request("GET", PAGES_CONNECTIONS_PATH)
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code,
+			context="list_facebook_connections",
+			response_json=data,
+		)
+		return normalize_connections_payload(
+			data or {}, context="list_facebook_connections"
+		)
+
+	def disconnect_page(self, *, page_id: str) -> dict[str, Any]:
+		"""POST pages/disconnect — revoke page credentials for this tenant."""
+		page_id = (page_id or "").strip()
+		if not page_id:
+			raise ConnectorError("disconnect_facebook_page: page_id is required")
+
+		response = self.client.request(
+			"POST",
+			PAGES_DISCONNECT_PATH,
+			json_body={"page_id": page_id},
+		)
+		data = _safe_response_json(response)
+		_raise_for_status(
+			response.status_code,
+			context="disconnect_facebook_page",
+			response_json=data,
+		)
+		return normalize_page_disconnect_payload(
+			data or {}, context="disconnect_facebook_page"
 		)

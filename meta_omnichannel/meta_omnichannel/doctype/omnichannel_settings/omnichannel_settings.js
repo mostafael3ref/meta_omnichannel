@@ -192,10 +192,17 @@ frappe.provide("meta_omnichannel.settings_form");
 
 				oauth.setPrepareInFlight(true);
 				return new Promise(function (resolve) {
+					var args = {};
+					if (opts.page_id) {
+						args.page_id = String(opts.page_id);
+					}
 					frappe.call({
 						method: "meta_omnichannel.onboarding.service.begin_meta_connect",
+						args: args,
 						freeze: true,
-						freeze_message: __("Preparing Facebook authorization..."),
+						freeze_message: opts.page_id
+							? __("Preparing Facebook reconnect...")
+							: __("Preparing Facebook authorization..."),
 						callback: function (r) {
 							oauth.setPrepareInFlight(false);
 							var payload = (r && r.message) || {};
@@ -263,6 +270,373 @@ frappe.provide("meta_omnichannel.settings_form");
 			indicator: "blue",
 			message: __("Connection setup coming soon."),
 		});
+	};
+
+	sf.escape = function (value) {
+		return frappe.utils.escape_html(value == null ? "" : String(value));
+	};
+
+	sf.formatUnix = function (value) {
+		if (value == null || value === "") {
+			return __("Unknown");
+		}
+		var sec = Number(value);
+		if (!isFinite(sec) || sec <= 0) {
+			return __("Unknown");
+		}
+		if (sec > 1e12) {
+			sec = Math.floor(sec / 1000);
+		}
+		try {
+			return frappe.datetime.str_to_user(
+				frappe.datetime.unix_to_datetime
+					? frappe.datetime.unix_to_datetime(sec)
+					: new Date(sec * 1000).toISOString().slice(0, 19).replace("T", " ")
+			);
+		} catch (e) {
+			return new Date(sec * 1000).toLocaleString();
+		}
+	};
+
+	sf.renderConnectedAccounts = function (frm) {
+		var wrap = frm.$wrapper.find(".mo-connected-accounts");
+		if (!wrap.length) {
+			wrap = $(
+				'<div class="mo-connected-accounts form-section" style="margin-top: 1.5rem;">' +
+					'<div class="section-head">' +
+					'<h3 class="mo-connected-accounts-title"></h3>' +
+					"</div>" +
+					'<div class="mo-connected-accounts-toolbar" style="margin: 0.5rem 0;"></div>' +
+					'<div class="mo-connected-accounts-body"></div>' +
+					"</div>"
+			);
+			frm.$wrapper.find(".form-layout").append(wrap);
+		}
+		wrap.find(".mo-connected-accounts-title").text(__("Connected Accounts"));
+		var toolbar = wrap.find(".mo-connected-accounts-toolbar");
+		toolbar.empty();
+		var refreshBtn = $(
+			'<button type="button" class="btn btn-default btn-sm"></button>'
+		).text(__("Refresh"));
+		refreshBtn.on("click", function () {
+			sf.loadConnectedAccounts(frm, { force: true });
+		});
+		toolbar.append(refreshBtn);
+		var syncBtn = $(
+			'<button type="button" class="btn btn-default btn-sm" style="margin-left:0.35rem;"></button>'
+		).text(__("Sync Connection Status"));
+		syncBtn.on("click", function () {
+			sf.confirmSyncConnectionStatus(frm);
+		});
+		toolbar.append(syncBtn);
+		// Settings load/refresh: read-only inventory only (no Channel writes).
+		sf.loadConnectedAccounts(frm);
+	};
+
+	sf.loadConnectedAccounts = function (frm, opts) {
+		opts = opts || {};
+		var body = frm.$wrapper.find(".mo-connected-accounts-body");
+		if (!body.length) {
+			return;
+		}
+		body.html(
+			'<p class="text-muted mo-ca-loading">' +
+				sf.escape(__("Loading connected Facebook Pages…")) +
+				"</p>"
+		);
+		frappe.call({
+			method: "meta_omnichannel.onboarding.facebook_accounts.list_facebook_connections",
+			args: {},
+			callback: function (r) {
+				var payload = (r && r.message) || {};
+				sf.renderConnectedAccountsBody(frm, payload);
+			},
+			error: function () {
+				sf.renderConnectedAccountsBody(frm, {
+					ok: false,
+					error: __("Could not load connected accounts."),
+					error_code: "rpc_error",
+					retryable: true,
+				});
+			},
+		});
+	};
+
+	sf.confirmSyncConnectionStatus = function (frm) {
+		frappe.confirm(
+			__(
+				"Sync Connection Status updates local Facebook Channel status from the Connector inventory. This does not disconnect Pages or delete history. Continue?"
+			),
+			function () {
+				frappe.call({
+					method:
+						"meta_omnichannel.onboarding.facebook_accounts.reconcile_facebook_connections",
+					args: {},
+					freeze: true,
+					freeze_message: __("Synchronizing connection status…"),
+					callback: function (r) {
+						var payload = (r && r.message) || {};
+						if (!payload.ok) {
+							frappe.msgprint({
+								title: __("Sync failed"),
+								indicator: "red",
+								message: sf.escape(
+									payload.error ||
+										__("Could not synchronize connection status.")
+								),
+							});
+							return;
+						}
+						frappe.show_alert({
+							message:
+								payload.message ||
+								__("Local Channel status was synchronized with the Connector."),
+							indicator: "green",
+						});
+						sf.loadConnectedAccounts(frm, { force: true });
+					},
+					error: function () {
+						frappe.msgprint({
+							title: __("Sync failed"),
+							indicator: "red",
+							message: __("Could not synchronize connection status."),
+						});
+					},
+				});
+			}
+		);
+	};
+
+	sf.renderConnectedAccountsBody = function (frm, payload) {
+		var body = frm.$wrapper.find(".mo-connected-accounts-body");
+		if (!body.length) {
+			return;
+		}
+		body.empty();
+		if (!payload || !payload.ok) {
+			var err =
+				(payload && (payload.error || payload.message)) ||
+				__("Could not load connected accounts.");
+			body.append(
+				$('<div class="alert alert-danger" role="alert"></div>').text(err)
+			);
+			if (payload && payload.retryable !== false) {
+				var retry = $('<button type="button" class="btn btn-primary btn-sm"></button>').text(
+					__("Retry")
+				);
+				retry.on("click", function () {
+					sf.loadConnectedAccounts(frm, { force: true });
+				});
+				body.append(retry);
+			}
+			return;
+		}
+		var rows = payload.connections || [];
+		if (!rows.length) {
+			body.append(
+				$('<div class="alert alert-info" role="status"></div>').text(
+					__(
+						"No Facebook Pages are connected yet. Use Connect Facebook to authorize a Page."
+					)
+				)
+			);
+			return;
+		}
+		rows.forEach(function (row) {
+			body.append(sf.buildConnectionCard(frm, row));
+		});
+	};
+
+	sf.buildConnectionCard = function (frm, row) {
+		var card = $(
+			'<div class="mo-ca-card" style="border: 1px solid var(--border-color, #d1d8dd); border-radius: 6px; padding: 0.85rem 1rem; margin: 0.75rem 0;"></div>'
+		);
+		var head = $(
+			'<div class="mo-ca-card-head" style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:flex-start; justify-content:space-between;"></div>'
+		);
+		var meta = $('<div class="mo-ca-meta" style="min-width:12rem; flex:1;"></div>');
+		meta.append(
+			$('<div style="display:flex; align-items:center; gap:0.5rem;"></div>')
+				.append(
+					$(
+						'<span class="mo-ca-fb-icon" aria-hidden="true" style="display:inline-flex; width:1.35rem; height:1.35rem; border-radius:3px; background:#1877f2; color:#fff; font-weight:700; font-size:0.85rem; align-items:center; justify-content:center;">f</span>'
+					)
+				)
+				.append($("<strong></strong>").text(row.page_name || row.page_id || ""))
+		);
+		meta.append(
+			$('<div class="text-muted" style="margin-top:0.25rem;"></div>').html(
+				__("Page ID") + ": <code>" + sf.escape(row.page_id || "") + "</code>"
+			)
+		);
+		meta.append(
+			$("<div></div>").text(
+				__("Status") + ": " + __(row.connection_label || row.connection_status || "")
+			)
+		);
+		meta.append(
+			$('<div class="text-muted"></div>').text(
+				__("Connected") + ": " + sf.formatUnix(row.connected_at)
+			)
+		);
+		meta.append(
+			$("<div></div>").text(
+				__("Token health") + ": " + __(String(row.token_health || "not_verified"))
+			)
+		);
+		meta.append(
+			$("<div></div>").text(
+				__("Webhook") + ": " + __(String(row.webhook_status || "not_verified"))
+			)
+		);
+		if (row.reconnection_required) {
+			meta.append(
+				$('<div class="text-warning" style="margin-top:0.35rem;"></div>').text(
+					__("Reconnection required")
+				)
+			);
+		}
+		head.append(meta);
+
+		var actions = $('<div class="mo-ca-actions" style="display:flex; gap:0.35rem; flex-wrap:wrap;"></div>');
+		var manage = $(
+			'<button type="button" class="btn btn-default btn-sm dropdown-toggle" data-toggle="dropdown" aria-haspopup="true" aria-expanded="false"></button>'
+		).text(__("Manage"));
+		var menu = $('<div class="dropdown-menu dropdown-menu-right"></div>');
+		var details = $('<a class="dropdown-item" href="#"></a>').text(__("Connection Details"));
+		details.on("click", function (e) {
+			e.preventDefault();
+			sf.showConnectionDetails(row);
+		});
+		menu.append(details);
+
+		var reconnect = $('<a class="dropdown-item" href="#"></a>').text(__("Reconnect Account"));
+		if (!row.can_reconnect) {
+			reconnect.addClass("disabled text-muted");
+			reconnect.attr("aria-disabled", "true");
+		} else {
+			reconnect.on("click", function (e) {
+				e.preventDefault();
+				sf.startReconnect(frm, row);
+			});
+		}
+		menu.append(reconnect);
+
+		var disconnect = $('<a class="dropdown-item text-danger" href="#"></a>').text(
+			__("Disconnect Account")
+		);
+		if (!row.can_disconnect) {
+			disconnect.addClass("disabled text-muted");
+			disconnect.removeClass("text-danger");
+			disconnect.attr("aria-disabled", "true");
+		} else {
+			disconnect.on("click", function (e) {
+				e.preventDefault();
+				sf.confirmDisconnect(frm, row);
+			});
+		}
+		menu.append(disconnect);
+
+		var dropdown = $('<div class="dropdown" style="display:inline-block;"></div>');
+		dropdown.append(manage).append(menu);
+		actions.append(dropdown);
+		head.append(actions);
+		card.append(head);
+		return card;
+	};
+
+	sf.showConnectionDetails = function (row) {
+		var lines = [
+			__("Page name") + ": " + (row.page_name || ""),
+			__("Page ID") + ": " + (row.page_id || ""),
+			__("Status") + ": " + (row.connection_label || row.connection_status || ""),
+			__("Token health") + ": " + (row.token_health || ""),
+			__("Webhook") + ": " + (row.webhook_status || ""),
+			__("Reconnection required") +
+				": " +
+				(row.reconnection_required ? __("Yes") : __("No")),
+		];
+		if (row.channel && row.channel.name) {
+			lines.push(__("Local channel") + ": " + row.channel.name);
+		}
+		frappe.msgprint({
+			title: __("Connection Details"),
+			indicator: "blue",
+			message: lines
+				.map(function (line) {
+					return "<div>" + sf.escape(line) + "</div>";
+				})
+				.join(""),
+		});
+	};
+
+	sf.startReconnect = function (frm, row) {
+		if (!row || !row.page_id || !row.can_reconnect) {
+			return;
+		}
+		frappe.confirm(
+			__(
+				"Reconnect Facebook Page {0}? You will authorize Meta again and must confirm the same Page. Historical conversations are preserved.",
+				[row.page_name || row.page_id]
+			),
+			function () {
+				sf.runConnectMetaAccount({ page_id: row.page_id });
+			}
+		);
+	};
+
+	sf.confirmDisconnect = function (frm, row) {
+		if (!row || !row.page_id || !row.can_disconnect) {
+			return;
+		}
+		var pageName = row.page_name || row.page_id;
+		frappe.confirm(
+			__(
+				"Disconnect Facebook Page {0}?\n\n• New messaging for this Page will stop.\n• Historical conversations remain available.\n• Other connected accounts are unaffected.",
+				[pageName]
+			),
+			function () {
+				frappe.call({
+					method:
+						"meta_omnichannel.onboarding.facebook_accounts.disconnect_facebook_page",
+					args: { page_id: row.page_id },
+					freeze: true,
+					freeze_message: __("Disconnecting Facebook Page…"),
+					callback: function (r) {
+						var payload = (r && r.message) || {};
+						if (!payload.ok) {
+							frappe.msgprint({
+								title: __("Disconnect failed"),
+								indicator: "red",
+								message: sf.escape(
+									payload.error || __("Could not disconnect the Facebook Page.")
+								),
+							});
+							return;
+						}
+						var msg = payload.message || __("Facebook Page disconnected.");
+						if (payload.warning) {
+							msg += "<br><br>" + sf.escape(payload.warning);
+						}
+						frappe.msgprint({
+							title: __("Disconnected"),
+							indicator: payload.warning ? "orange" : "green",
+							message: msg,
+						});
+						sf.loadConnectedAccounts(frm, { force: true });
+					},
+					error: function () {
+						frappe.msgprint({
+							title: __("Disconnect failed"),
+							indicator: "red",
+							message: __(
+								"Could not disconnect the Facebook Page. Refresh Connected Accounts before retrying."
+							),
+						});
+					},
+				});
+			}
+		);
 	};
 })(meta_omnichannel.settings_form);
 
@@ -361,5 +735,7 @@ frappe.ui.form.on("Omnichannel Settings", {
 				}
 			);
 		});
+
+		meta_omnichannel.settings_form.renderConnectedAccounts(frm);
 	},
 });

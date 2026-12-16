@@ -3,3 +3,18 @@
   color: var(--text-muted);
   font-size: 12px;
 }
+
+.mo-connected-accounts .mo-connected-accounts-title {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.mo-ca-card {
+  background: var(--fg-color, #fff);
+}
+
+@media (max-width: 768px) {
+  .mo-ca-card-head {
+    flex-direction: column;
+  }
+}

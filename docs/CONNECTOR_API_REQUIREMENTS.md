@@ -85,7 +85,9 @@ Page discovery / connect (Phase 3.2 — confirmed):
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/api/facebook/pages/list` | Body: `{ "facebook_user_id" }`. Returns `{ "pages": [{ "id", "name", "tasks" }] }`. No tokens. |
-| POST | `/api/facebook/pages/connect` | Body: `{ "facebook_user_id", "page_id" }`. Returns `{ "tenant_id", "provider", "page_id", "page_name", "credentials_connected", "webhook_status", "webhook_verified", "subscribed_fields", "webhook_error" }`. Verifies Meta `/{page-id}/subscribed_apps`. Same endpoint supports webhook retry. |
+| POST | `/api/facebook/pages/connect` | Body: `{ "facebook_user_id", "page_id" }`. Returns `{ "tenant_id", "provider", "page_id", "page_name", "credentials_connected", "webhook_status", "webhook_verified", "subscribed_fields", "webhook_error", "profiles_reopened?" }`. Verifies Meta `/{page-id}/subscribed_apps`. Same endpoint supports webhook retry / reconnect. |
+| GET | `/api/facebook/pages/connections` | Local-first connected Page inventory (no Graph). Returns `{ "tenant_id", "provider", "connections": [{ "page_id", "page_name", "connection_status", "webhook_status", "webhook_verified", "token_health", "connected_at", "updated_at", "reconnection_required", "reconnection_reasons", "remote_unsubscribe_*" }] }`. Statuses: `active`/`revoked`/`paused`. |
+| POST | `/api/facebook/pages/disconnect` | Body: `{ "page_id" }`. Returns `{ "tenant_id", "provider", "page_id", "status", "profiles_deleted", "webhook_unsubscribe", "webhook_unsubscribe_error", "idempotent", "instagram_protection" }`. |
 
 Legacy suggested paths (not called):
 

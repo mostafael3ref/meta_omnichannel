@@ -180,6 +180,19 @@ def _release_connect_lock(tenant_id: str, page_id: str, token: str | None) -> No
 		pass
 
 
+def _owns_connect_lock(tenant_id: str, page_id: str, token: str | None) -> bool:
+	"""True when Redis still holds ``token`` for this page connect lock."""
+	if not token or not tenant_id or not page_id:
+		return False
+	logical = _connect_lock_key(tenant_id, page_id)
+	try:
+		cache = frappe.cache()
+		raw_key = cache.make_key(logical) if hasattr(cache, "make_key") else logical
+		return cache.get(raw_key) == token
+	except Exception:
+		return False
+
+
 def _local_channel_for_page(page_id: str) -> dict[str, Any] | None:
 	page_id = (page_id or "").strip()
 	if not page_id:
@@ -187,7 +200,14 @@ def _local_channel_for_page(page_id: str) -> dict[str, Any] | None:
 	row = frappe.db.get_value(
 		"Omnichannel Channel",
 		{"provider": CHANNEL_PROVIDER, "external_account_id": page_id},
-		["name", "channel_name", "status", "is_enabled", "external_account_id"],
+		[
+			"name",
+			"channel_name",
+			"status",
+			"is_enabled",
+			"external_account_id",
+			"external_account_name",
+		],
 		as_dict=True,
 	)
 	return row
@@ -372,9 +392,23 @@ def discover_facebook_pages(session_id: str | None = None) -> dict:
 			_sanitize_page_for_browser(page, already_linked=bool(linked))
 		)
 
-	# Intended page auto-continue only when already bound in this selection context
-	# (e.g. prior confirm). Fresh discovery never auto-connects.
-	intended_page_id = None
+	# Targeted reconnect binds intended_page_id on the OAuth session owner.
+	intended_page_id = str(_owner.get("intended_page_id") or "").strip() or None
+	if intended_page_id and intended_page_id not in {p["id"] for p in eligible}:
+		return _public_error(
+			error=_(
+				"The authorized Facebook account does not include the Page selected "
+				"for reconnect. Confirm the correct Meta user and try again."
+			),
+			error_code="intended_page_missing",
+			extra={
+				"session_id": session_id,
+				"intended_page_id": intended_page_id,
+				"pages": public_pages,
+				**public_auth,
+				"page_connection_status": PAGE_CONNECTION_NOT_CONNECTED,
+			},
+		)
 
 	selection = {
 		"session_id": session_id,
@@ -394,6 +428,7 @@ def discover_facebook_pages(session_id: str | None = None) -> dict:
 			"phase": PHASE_EMPTY,
 			"selection_token": token,
 			"pages": [],
+			"intended_page_id": intended_page_id,
 			"message": _(
 				"No Facebook Pages with messaging permission are available for this account."
 			),
@@ -405,13 +440,21 @@ def discover_facebook_pages(session_id: str | None = None) -> dict:
 			"page_connection_status": PAGE_CONNECTION_NOT_CONNECTED,
 		}
 
+	message = _("Select a Facebook Page to connect to this site.")
+	if intended_page_id:
+		message = _(
+			"Confirm reconnect for the selected Facebook Page. "
+			"Another Page cannot be connected in this session."
+		)
+
 	return {
 		"ok": True,
 		"phase": PHASE_SELECT,
 		"selection_token": token,
 		"pages": public_pages,
+		"intended_page_id": intended_page_id,
 		"requires_confirmation": True,
-		"message": _("Select a Facebook Page to connect to this site."),
+		"message": message,
 		"webhook_status": WEBHOOK_UNVERIFIED,
 		"messaging_ready": False,
 		"credentials_connected": False,
@@ -544,6 +587,21 @@ def confirm_facebook_page(
 		)
 
 	tenant_id = _assert_selection_owner(selection)
+
+	intended_page_id = str(selection.get("intended_page_id") or "").strip() or None
+	if intended_page_id and page_id != intended_page_id:
+		return _public_error(
+			error=_(
+				"This reconnect session is bound to a different Facebook Page. "
+				"Select the original Page or start reconnect again."
+			),
+			error_code="intended_page_mismatch",
+			extra={
+				"selection_token": selection_token,
+				"intended_page_id": intended_page_id,
+				"page_id": page_id,
+			},
+		)
 
 	eligible_ids = {
 		str(x).strip() for x in (selection.get("eligible_page_ids") or []) if str(x).strip()

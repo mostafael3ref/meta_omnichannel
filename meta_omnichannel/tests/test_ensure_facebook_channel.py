@@ -67,6 +67,8 @@ class TestEnsureFacebookChannel(unittest.TestCase):
 			name="CHAN-1",
 			channel_name="Facebook Page PAGE-1",
 			external_account_name=None,
+			status="Connected",
+			is_enabled=1,
 		)
 		name = self.sync._ensure_facebook_channel("PAGE-1", "Real Page Name")
 		self.assertEqual(name, "CHAN-1")
@@ -86,6 +88,8 @@ class TestEnsureFacebookChannel(unittest.TestCase):
 			name="CHAN-1",
 			channel_name="Real Page Name",
 			external_account_name="Real Page Name",
+			status="Connected",
+			is_enabled=1,
 		)
 		name = self.sync._ensure_facebook_channel("PAGE-1", "Real Page Name")
 		self.assertEqual(name, "CHAN-1")
@@ -97,6 +101,8 @@ class TestEnsureFacebookChannel(unittest.TestCase):
 			name="CHAN-1",
 			channel_name="Old Name",
 			external_account_name="Old Name",
+			status="Connected",
+			is_enabled=1,
 		)
 		for blank in (None, "", "   "):
 			self.frappe.db.set_value.reset_mock()
@@ -109,6 +115,8 @@ class TestEnsureFacebookChannel(unittest.TestCase):
 			name="CHAN-1",
 			channel_name="Real Page Name",
 			external_account_name="Stale External",
+			status="Connected",
+			is_enabled=1,
 		)
 		self.sync._ensure_facebook_channel("PAGE-1", "Real Page Name")
 		self.frappe.db.set_value.assert_called_once_with(
@@ -118,11 +126,31 @@ class TestEnsureFacebookChannel(unittest.TestCase):
 			update_modified=False,
 		)
 
+	def test_reactivates_disconnected_channel_same_identity(self):
+		self.frappe.db.get_value.return_value = SimpleNamespace(
+			name="CHAN-1",
+			channel_name="Acme",
+			external_account_name="Acme",
+			status="Disconnected",
+			is_enabled=0,
+		)
+		name = self.sync._ensure_facebook_channel("PAGE-1", "Acme")
+		self.assertEqual(name, "CHAN-1")
+		self.frappe.get_doc.assert_not_called()
+		self.frappe.db.set_value.assert_called_once_with(
+			"Omnichannel Channel",
+			"CHAN-1",
+			{"status": "Connected", "is_enabled": 1},
+			update_modified=False,
+		)
+
 	def test_preserves_existing_document_id(self):
 		self.frappe.db.get_value.return_value = SimpleNamespace(
 			name="CHAN-KEEP",
 			channel_name="Old",
 			external_account_name="Old",
+			status="Connected",
+			is_enabled=1,
 		)
 		name = self.sync._ensure_facebook_channel("PAGE-1", "New")
 		self.assertEqual(name, "CHAN-KEEP")
