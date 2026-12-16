@@ -770,30 +770,40 @@ def _run_deletion_pipeline(
 
 	try:
 		status = str(doc.lifecycle_status or "")
-		if status in {"confirmed", "failed_retryable"} and not doc.connector_deletion_operation_id:
+		checkpoint = str(doc.checkpoint or "")
+		local_done = {
+			"local_purge_committed",
+			"file_cleanup_pending",
+			"completion_pending",
+			"completed",
+		}
+
+		# Before local purge: recover/verify Connector purge. When
+		# connector_deletion_operation_id is set, this GETs operation status and
+		# never repeats POST /delete. Resume of failed_retryable jobs always
+		# re-enters here so a partially completed remote purge is reused.
+		if checkpoint not in local_done and status in {
+			"confirmed",
+			"failed_retryable",
+			"connector_purged",
+			"local_purge_pending",
+		}:
 			result = _ensure_connector_purged(doc, confirmation_token=confirmation_token)
 			if not result.get("ok"):
 				return result
 			doc = frappe.get_doc(JOB_DOCTYPE, job_name)
 			status = str(doc.lifecycle_status or "")
+			checkpoint = str(doc.checkpoint or "")
 
-		if status in {
+		if checkpoint not in local_done and status in {
 			"connector_purged",
 			"local_purge_pending",
 			"failed_retryable",
-		} and status != "local_purge_committed":
+		}:
 			# Re-enter local purge when checkpoint is before committed.
 			doc = frappe.get_doc(JOB_DOCTYPE, job_name)
-			if str(doc.lifecycle_status or "") in {
-				"connector_purged",
-				"local_purge_pending",
-				"failed_retryable",
-			} and str(doc.checkpoint or "") not in {
-				"local_purge_committed",
-				"file_cleanup_pending",
-				"completion_pending",
-				"completed",
-			}:
+			checkpoint = str(doc.checkpoint or "")
+			if checkpoint not in local_done:
 				if not _owns_connect_lock(tenant_id, page_id, lock_token):
 					_mark_job_failed(
 						job_name,
@@ -1109,8 +1119,110 @@ def _file_is_exclusive(file_name: str, *, channel_message_names: set[str]) -> bo
 	return True
 
 
+def _delete_docs_if_exist(doctype: str, names: list[str]) -> None:
+	for name in names:
+		name = str(name or "").strip()
+		if name and frappe.db.exists(doctype, name):
+			frappe.delete_doc(doctype, name, ignore_permissions=True, force=False)
+
+
+def _collect_dynamic_link_names(
+	*, doctype: str, reference_doctype: str, reference_names: list[str]
+) -> list[str]:
+	"""Collect Comment / ToDo / Notification Log style dynamic references."""
+	if not reference_names:
+		return []
+	# DocType field names differ slightly across Version / Comment / ToDo / Notification Log.
+	field_pairs = {
+		"Comment": ("reference_doctype", "reference_name"),
+		"ToDo": ("reference_type", "reference_name"),
+		"Notification Log": ("document_type", "document_name"),
+		"Version": ("ref_doctype", "docname"),
+	}
+	pair = field_pairs.get(doctype)
+	if not pair:
+		return []
+	ref_type_field, ref_name_field = pair
+	try:
+		return frappe.get_all(
+			doctype,
+			filters={
+				ref_type_field: reference_doctype,
+				ref_name_field: ["in", reference_names],
+			},
+			pluck="name",
+			limit_page_length=5000,
+		)
+	except Exception:
+		return []
+
+
+def _collect_scoped_sync_logs(
+	*, channel_name: str, conversations: list[str]
+) -> dict[str, Any]:
+	"""Collect Sync Logs for this Channel/Conversations; fail closed on conflicts.
+
+	Sync Log has Link fields to both Channel and Conversation. Conversation-linked
+	logs must be deleted before Conversations even when ``channel`` is empty.
+	A log that points at our Conversation but a *different* Channel is a conflict.
+	"""
+	by_channel = frappe.get_all(
+		SYNC_LOG_DOCTYPE,
+		filters={"channel": channel_name},
+		fields=["name", "channel", "conversation"],
+		limit_page_length=10000,
+	)
+	by_conversation: list[Any] = []
+	if conversations:
+		by_conversation = frappe.get_all(
+			SYNC_LOG_DOCTYPE,
+			filters={"conversation": ["in", conversations]},
+			fields=["name", "channel", "conversation"],
+			limit_page_length=10000,
+		)
+
+	conversation_set = set(conversations)
+	merged: dict[str, Any] = {}
+	for row in list(by_channel) + list(by_conversation):
+		if isinstance(row, dict):
+			name = str(row.get("name") or "").strip()
+			channel = str(row.get("channel") or "").strip()
+			conversation = str(row.get("conversation") or "").strip()
+		else:
+			name = str(getattr(row, "name", "") or "").strip()
+			channel = str(getattr(row, "channel", "") or "").strip()
+			conversation = str(getattr(row, "conversation", "") or "").strip()
+		if not name:
+			continue
+		# Fail closed: conversation belongs to our channel, but Sync Log points elsewhere.
+		if conversation and conversation in conversation_set:
+			if channel and channel != channel_name:
+				return {
+					"ok": False,
+					"error": _(
+						"Sync Log {0} links conversation {1} to a different Channel {2}"
+					).format(name, conversation, channel),
+					"error_code": "sync_log_channel_conflict",
+					"names": [],
+				}
+		merged[name] = {"name": name, "channel": channel, "conversation": conversation}
+
+	return {"ok": True, "names": sorted(merged.keys()), "rows": list(merged.values())}
+
+
 def _execute_local_purge(channel_name: str, *, page_id: str) -> dict[str, Any]:
-	"""Delete scoped DocTypes in dependency order inside one DB transaction."""
+	"""Delete scoped DocTypes in dependency order inside one DB transaction.
+
+	Order (derived from Link relationships):
+	1. Collect manifests (messages, conversations, sync logs, notes, dynamic links, files)
+	2. Detach exclusive File links (prevent premature disk deletion via hooks)
+	3. Notes → Notification Log / Comment / ToDo / Version for scoped docs
+	4. Sync Logs (Channel **or** Conversation links) — before Conversations/Channel
+	5. Messages (child Attachments cascade with parent)
+	6. Conversations (Contact/Lead Links are cleared with the Conversation; Contacts/Leads preserved)
+	7. Channel
+	8. Commit — physical File cleanup happens only after this returns successfully
+	"""
 	if not channel_name or not frappe.db.exists(CHANNEL_DOCTYPE, channel_name):
 		# Channel already gone — treat as success for idempotent resume.
 		return {"ok": True, "file_manifest": []}
@@ -1150,6 +1262,67 @@ def _execute_local_purge(channel_name: str, *, page_id: str) -> dict[str, Any]:
 		f for f in file_candidates if _file_is_exclusive(f, channel_message_names=message_set)
 	]
 
+	sync_scope = _collect_scoped_sync_logs(
+		channel_name=channel_name, conversations=conversations
+	)
+	if not sync_scope.get("ok"):
+		return {
+			"ok": False,
+			"error": sync_scope.get("error") or _("Sync Log conflict"),
+			"error_code": sync_scope.get("error_code") or "sync_log_channel_conflict",
+		}
+	sync_log_names = list(sync_scope.get("names") or [])
+
+	notes: list[str] = []
+	if conversations:
+		notes = frappe.get_all(
+			NOTE_DOCTYPE,
+			filters={"conversation": ["in", conversations]},
+			pluck="name",
+		)
+
+	# Dynamic-link dependents (best-effort collection; missing DocTypes are ignored).
+	scoped_refs: list[tuple[str, list[str]]] = [
+		(MESSAGE_DOCTYPE, messages),
+		(CONVERSATION_DOCTYPE, conversations),
+		(CHANNEL_DOCTYPE, [channel_name]),
+		(NOTE_DOCTYPE, notes),
+		(SYNC_LOG_DOCTYPE, sync_log_names),
+	]
+	notification_names: list[str] = []
+	comment_names: list[str] = []
+	todo_names: list[str] = []
+	version_names: list[str] = []
+	for ref_dt, ref_names in scoped_refs:
+		notification_names.extend(
+			_collect_dynamic_link_names(
+				doctype="Notification Log",
+				reference_doctype=ref_dt,
+				reference_names=ref_names,
+			)
+		)
+		comment_names.extend(
+			_collect_dynamic_link_names(
+				doctype="Comment",
+				reference_doctype=ref_dt,
+				reference_names=ref_names,
+			)
+		)
+		todo_names.extend(
+			_collect_dynamic_link_names(
+				doctype="ToDo",
+				reference_doctype=ref_dt,
+				reference_names=ref_names,
+			)
+		)
+		version_names.extend(
+			_collect_dynamic_link_names(
+				doctype="Version",
+				reference_doctype=ref_dt,
+				reference_names=ref_names,
+			)
+		)
+
 	try:
 		# Detach Files from messages before delete so Frappe hooks do not
 		# race-delete disk files inside the DB transaction.
@@ -1172,50 +1345,17 @@ def _execute_local_purge(channel_name: str, *, page_id: str) -> dict[str, Any]:
 					tuple([MESSAGE_DOCTYPE, *messages]),
 				)
 
-		if conversations:
-			notes = frappe.get_all(
-				NOTE_DOCTYPE,
-				filters={"conversation": ["in", conversations]},
-				pluck="name",
-			)
-			for name in notes:
-				frappe.delete_doc(NOTE_DOCTYPE, name, ignore_permissions=True, force=False)
+		_delete_docs_if_exist(NOTE_DOCTYPE, notes)
+		_delete_docs_if_exist("Notification Log", sorted(set(notification_names)))
+		_delete_docs_if_exist("Comment", sorted(set(comment_names)))
+		_delete_docs_if_exist("ToDo", sorted(set(todo_names)))
+		_delete_docs_if_exist("Version", sorted(set(version_names)))
 
-		for name in messages:
-			frappe.delete_doc(MESSAGE_DOCTYPE, name, ignore_permissions=True, force=False)
+		# Sync Logs before Conversations / Channel (Link constraints).
+		_delete_docs_if_exist(SYNC_LOG_DOCTYPE, sync_log_names)
 
-		# Best-effort notification cleanup for deleted conversations.
-		for conv_name in conversations:
-			try:
-				logs = frappe.get_all(
-					"Notification Log",
-					filters={
-						"document_type": CONVERSATION_DOCTYPE,
-						"document_name": conv_name,
-					},
-					pluck="name",
-					limit_page_length=100,
-				)
-				for log_name in logs:
-					frappe.delete_doc(
-						"Notification Log", log_name, ignore_permissions=True, force=False
-					)
-			except Exception:
-				pass
-
-		for name in conversations:
-			frappe.delete_doc(
-				CONVERSATION_DOCTYPE, name, ignore_permissions=True, force=False
-			)
-
-		sync_logs = frappe.get_all(
-			SYNC_LOG_DOCTYPE,
-			filters={"channel": channel_name},
-			pluck="name",
-		)
-		for name in sync_logs:
-			frappe.delete_doc(SYNC_LOG_DOCTYPE, name, ignore_permissions=True, force=False)
-
+		_delete_docs_if_exist(MESSAGE_DOCTYPE, messages)
+		_delete_docs_if_exist(CONVERSATION_DOCTYPE, conversations)
 		frappe.delete_doc(CHANNEL_DOCTYPE, channel_name, ignore_permissions=True, force=False)
 		frappe.db.commit()
 	except Exception as exc:
@@ -1227,7 +1367,7 @@ def _execute_local_purge(channel_name: str, *, page_id: str) -> dict[str, Any]:
 			"detail": str(exc)[:160],
 		}
 
-	# Verify scoped leftovers.
+	# Verify scoped leftovers (after successful commit).
 	if frappe.db.exists(CHANNEL_DOCTYPE, channel_name):
 		return {
 			"ok": False,
@@ -1244,6 +1384,20 @@ def _execute_local_purge(channel_name: str, *, page_id: str) -> dict[str, Any]:
 		return {
 			"ok": False,
 			"error": _("Conversations remain after purge"),
+			"error_code": "local_purge_incomplete",
+		}
+	if frappe.db.count(SYNC_LOG_DOCTYPE, {"channel": channel_name}):
+		return {
+			"ok": False,
+			"error": _("Channel-linked Sync Logs remain after purge"),
+			"error_code": "local_purge_incomplete",
+		}
+	if conversations and frappe.db.count(
+		SYNC_LOG_DOCTYPE, {"conversation": ["in", conversations]}
+	):
+		return {
+			"ok": False,
+			"error": _("Conversation-linked Sync Logs remain after purge"),
 			"error_code": "local_purge_incomplete",
 		}
 

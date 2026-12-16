@@ -193,7 +193,9 @@ class TestFacebookAccountDeletionService(unittest.TestCase):
 		)
 		self.frappe.db.set_value.reset_mock(side_effect=True, return_value=True)
 		self.frappe.db.commit = MagicMock()
+		self.frappe.db.rollback = MagicMock()
 		self.frappe.delete_doc.reset_mock()
+		self.frappe.delete_doc.side_effect = None
 
 		import meta_omnichannel.meta_connectors.permissions as permissions
 		import meta_omnichannel.onboarding.facebook_account_deletion as deletion
@@ -580,6 +582,225 @@ class TestFacebookAccountDeletionService(unittest.TestCase):
 		self.assertEqual(out["leads_linked"], 1)
 		self.assertTrue(out["contacts_preserved"])
 		self.assertTrue(out["leads_preserved"])
+
+	def test_collect_sync_logs_includes_empty_channel_conversation_links(self):
+		self.frappe.get_all.side_effect = [
+			[],  # by channel
+			[
+				SimpleNamespace(
+					name="mekc136sos",
+					channel=None,
+					conversation="jbr8eeef1a",
+				)
+			],
+		]
+		out = self.deletion._collect_scoped_sync_logs(
+			channel_name="CH-SANDBOX", conversations=["jbr8eeef1a"]
+		)
+		self.assertTrue(out["ok"])
+		self.assertEqual(out["names"], ["mekc136sos"])
+
+	def test_collect_sync_logs_fails_closed_on_cross_channel_conflict(self):
+		self.frappe.get_all.side_effect = [
+			[],
+			[
+				SimpleNamespace(
+					name="SL-CONFLICT",
+					channel="CH-OTHER",
+					conversation="jbr8eeef1a",
+				)
+			],
+		]
+		out = self.deletion._collect_scoped_sync_logs(
+			channel_name="CH-SANDBOX", conversations=["jbr8eeef1a"]
+		)
+		self.assertFalse(out["ok"])
+		self.assertEqual(out["error_code"], "sync_log_channel_conflict")
+
+	def test_local_purge_deletes_sync_logs_before_conversations(self):
+		"""Reproduce live LinkExistsError: Sync Log → Conversation before Conversation delete."""
+		order: list[tuple[str, str]] = []
+		alive = {
+			("Omnichannel Channel", "CH-SANDBOX"),
+			("Omnichannel Conversation", "jbr8eeef1a"),
+			("Omnichannel Sync Log", "mekc136sos"),
+		}
+
+		def _exists(doctype, name=None, filters=None):
+			# frappe.db.exists(doctype, name) or exists(doctype, filters)
+			key_name = name if isinstance(name, str) else None
+			if key_name:
+				return (doctype, key_name) in alive
+			return True
+
+		self.frappe.db.exists.side_effect = _exists
+		self.frappe.db.get_value.return_value = SimpleNamespace(
+			name="CH-SANDBOX",
+			provider="Facebook",
+			external_account_id="9001",
+		)
+
+		def _get_all(doctype, filters=None, pluck=None, fields=None, **kwargs):
+			if doctype == "Omnichannel Conversation":
+				return ["jbr8eeef1a"] if pluck else []
+			if doctype == "Omnichannel Message":
+				return []
+			if doctype == "Omnichannel Message Attachment":
+				return []
+			if doctype == "Omnichannel Note":
+				return []
+			if doctype == "Omnichannel Sync Log":
+				if isinstance(filters, dict) and filters.get("channel") == "CH-SANDBOX":
+					return []
+				if isinstance(filters, dict) and "conversation" in filters:
+					return [
+						SimpleNamespace(
+							name="mekc136sos",
+							channel="",
+							conversation="jbr8eeef1a",
+						)
+					]
+				return []
+			if doctype in {"Notification Log", "Comment", "ToDo", "Version"}:
+				return []
+			if doctype == "File":
+				return []
+			return []
+
+		self.frappe.get_all.side_effect = _get_all
+		self.frappe.db.count.return_value = 0
+
+		def _delete_doc(doctype, name, **_kwargs):
+			order.append((doctype, name))
+			# Simulate Frappe Link validation if Conversation deleted too early.
+			if doctype == "Omnichannel Conversation" and name == "jbr8eeef1a":
+				if ("Omnichannel Sync Log", "mekc136sos") in alive:
+					raise self.frappe.ValidationError(
+						"Cannot delete or cancel because Omnichannel Conversation "
+						"jbr8eeef1a is linked with Omnichannel Sync Log mekc136sos"
+					)
+			alive.discard((doctype, name))
+
+		self.frappe.delete_doc.side_effect = _delete_doc
+
+		out = self.deletion._execute_local_purge("CH-SANDBOX", page_id="9001")
+		self.assertTrue(out["ok"], out)
+		self.assertLess(
+			order.index(("Omnichannel Sync Log", "mekc136sos")),
+			order.index(("Omnichannel Conversation", "jbr8eeef1a")),
+		)
+		self.assertLess(
+			order.index(("Omnichannel Conversation", "jbr8eeef1a")),
+			order.index(("Omnichannel Channel", "CH-SANDBOX")),
+		)
+		self.frappe.db.commit.assert_called()
+		self.frappe.db.rollback.assert_not_called()
+
+	def test_local_purge_rolls_back_on_link_error(self):
+		self.frappe.db.exists.return_value = True
+		self.frappe.db.get_value.return_value = SimpleNamespace(
+			name="CH-SANDBOX",
+			provider="Facebook",
+			external_account_id="9001",
+		)
+
+		def _get_all(doctype, filters=None, pluck=None, fields=None, **kwargs):
+			if doctype == "Omnichannel Conversation":
+				return ["CONV-1"] if pluck else []
+			if doctype == "Omnichannel Message":
+				return []
+			if doctype == "Omnichannel Note":
+				return []
+			if doctype == "Omnichannel Sync Log":
+				return []
+			if doctype in {"Notification Log", "Comment", "ToDo", "Version"}:
+				return []
+			if doctype == "Omnichannel Message Attachment":
+				return []
+			return []
+
+		self.frappe.get_all.side_effect = _get_all
+		self.frappe.delete_doc.side_effect = self.frappe.ValidationError(
+			"Cannot delete or cancel because Omnichannel Conversation CONV-1 "
+			"is linked with Omnichannel Sync Log SL-X"
+		)
+		out = self.deletion._execute_local_purge("CH-SANDBOX", page_id="9001")
+		self.assertFalse(out["ok"])
+		self.assertEqual(out["error_code"], "local_purge_failed")
+		self.frappe.db.rollback.assert_called()
+		self.assertFalse(any(
+			c.args and c.args[0] == "File"
+			for c in self.frappe.delete_doc.call_args_list
+		))
+
+	def test_resume_connector_purged_reuses_operation_without_delete(self):
+		doc = MagicMock()
+		doc.name = "JOB-WB"
+		doc.page_id = "9001"
+		doc.tenant_id = "tenant-1"
+		doc.channel_name = "CH-SANDBOX"
+		doc.lifecycle_status = "failed_retryable"
+		doc.connector_deletion_operation_id = "op-existing"
+		doc.connector_generation = "g1"
+		doc.checkpoint = "local_purge_pending"
+		doc.file_cleanup_manifest = "[]"
+		doc.retry_count = 1
+
+		self.frappe.db.exists.return_value = True
+		self.frappe.get_doc.return_value = doc
+
+		with patch.object(
+			self.deletion, "_acquire_connect_lock", return_value=("tok", self.deletion.LOCK_ACQUIRED)
+		), patch.object(
+			self.deletion, "_owns_connect_lock", return_value=True
+		), patch.object(
+			self.deletion, "_release_connect_lock"
+		), patch.object(
+			self.deletion, "FacebookOAuthConnector"
+		) as oauth_cls, patch.object(
+			self.deletion, "_execute_local_purge", return_value={"ok": True, "file_manifest": []}
+		) as purge, patch.object(
+			self.deletion, "_cleanup_exclusive_files", return_value={"ok": True, "remaining": []}
+		), patch.object(
+			self.deletion, "_clear_page_profile_cache"
+		), patch.object(
+			self.deletion, "_complete_connector_operation", return_value={"ok": True}
+		) as complete:
+			oauth_cls.return_value.get_page_delete_operation.return_value = {
+				"tenant_id": "tenant-1",
+				"provider": "facebook",
+				"page_id": "9001",
+				"deletion_operation_id": "op-existing",
+				"lifecycle_status": "connector_purged",
+				"generation": "g1",
+				"counts": {},
+			}
+			out = self.deletion._run_deletion_pipeline("JOB-WB", confirmation_token=None)
+
+		self.assertTrue(out["ok"])
+		oauth_cls.return_value.delete_page.assert_not_called()
+		oauth_cls.return_value.get_page_delete_operation.assert_called()
+		purge.assert_called_once_with("CH-SANDBOX", page_id="9001")
+		complete.assert_called()
+
+	def test_unrelated_sync_logs_not_in_scope(self):
+		self.frappe.get_all.side_effect = [
+			[
+				SimpleNamespace(
+					name="SL-OURS", channel="CH-SANDBOX", conversation="CONV-1"
+				)
+			],
+			[
+				SimpleNamespace(
+					name="SL-OURS", channel="CH-SANDBOX", conversation="CONV-1"
+				)
+			],
+		]
+		out = self.deletion._collect_scoped_sync_logs(
+			channel_name="CH-SANDBOX", conversations=["CONV-1"]
+		)
+		self.assertTrue(out["ok"])
+		self.assertEqual(out["names"], ["SL-OURS"])
 
 	def test_ui_source_has_delete_account_actions(self):
 		from pathlib import Path
