@@ -31,6 +31,8 @@ class RedisCompatibleCache:
 		self.pickled: dict = {}
 		self.local: dict = {}
 		self.raise_on_set = False
+		# Production redis-py often returns bytes for raw SET values.
+		self.get_returns_bytes = False
 
 	def make_key(self, key, user=None, shared=False):
 		return f"site|{key}"
@@ -46,7 +48,12 @@ class RedisCompatibleCache:
 		return True
 
 	def get(self, key):
-		return self.redis.get(key)
+		value = self.redis.get(key)
+		if value is None:
+			return None
+		if self.get_returns_bytes and isinstance(value, str):
+			return value.encode("utf-8")
+		return value
 
 	def eval(self, script, numkeys, key, *args):
 		token = args[0] if args else None
@@ -1047,6 +1054,289 @@ class TestStaleReconcileRace(unittest.TestCase):
 		)
 		out = self.pages.confirm_facebook_page(selection_token=token, page_id="222")
 		self.assertEqual(out["error_code"], "intended_page_mismatch")
+
+
+def _production_revoked_row(**overrides):
+	"""Sanitized shape of the live White-box revoke inventory row (no live IDs)."""
+	row = _connection(
+		page_id="9001",
+		page_name="Sandbox Page",
+		connection_status="revoked",
+		webhook_status="unsubscribed",
+		webhook_verified=False,
+		token_health="missing",
+		reconnection_required=True,
+		reconnection_reasons=["credentials_missing"],
+		remote_unsubscribe_status="skipped_shared_instagram",
+		remote_unsubscribe_error=None,
+		updated_at=1797405449,
+	)
+	row.update(overrides)
+	return row
+
+
+def _active_sibling_row(**overrides):
+	row = _connection(
+		page_id="9002",
+		page_name="Sibling Page",
+		connection_status="active",
+		webhook_status="subscribed",
+		webhook_verified=True,
+		token_health="unknown",
+		reconnection_required=False,
+	)
+	row.update(overrides)
+	return row
+
+
+class TestDisconnectConfirmIncident(unittest.TestCase):
+	"""Phase 3.4.9.2 — live disconnect confirmation failure regressions."""
+
+	@classmethod
+	def setUpClass(cls):
+		cls.frappe = _install_fake_frappe()
+
+	def setUp(self):
+		self.frappe._redis_cache = RedisCompatibleCache()
+		# Reproduce production redis-py bytes returns for raw SET lock values.
+		self.frappe._redis_cache.get_returns_bytes = True
+		self.frappe.session.user = "Administrator"
+		self.frappe.get_roles.return_value = ["System Manager"]
+		settings = MagicMock()
+		settings.connector_tenant_id = "tenant-1"
+		self.frappe.get_single.return_value = settings
+		self.frappe.db.get_value.side_effect = None
+		self.frappe.db.get_value.return_value = SimpleNamespace(
+			name="CH-SANDBOX",
+			channel_name="Sandbox Page",
+			external_account_name="Sandbox Page",
+			status="Connected",
+			is_enabled=1,
+			external_account_id="9001",
+		)
+		self.frappe.db.set_value.reset_mock(side_effect=True, return_value=True)
+		self.frappe.db.set_value.side_effect = None
+		self.frappe.db.commit = MagicMock()
+
+		import meta_omnichannel.meta_connectors.permissions as permissions
+		import meta_omnichannel.onboarding.facebook_accounts as accounts
+		import meta_omnichannel.onboarding.facebook_pages as pages
+		import meta_omnichannel.onboarding.service as service
+
+		importlib.reload(permissions)
+		importlib.reload(service)
+		importlib.reload(pages)
+		importlib.reload(accounts)
+		self.accounts = accounts
+		self.pages = pages
+
+	def _disconnect_ok(self, **overrides):
+		payload = {
+			"tenant_id": "tenant-1",
+			"provider": "facebook",
+			"page_id": "9001",
+			"status": "revoked",
+			"profiles_deleted": 1,
+			"webhook_unsubscribe": "skipped_shared_instagram",
+			"webhook_unsubscribe_error": None,
+			"idempotent": False,
+			"instagram_protection": "shared",
+		}
+		payload.update(overrides)
+		return payload
+
+	def test_normalize_production_revoked_inventory_row(self):
+		out = normalize_connections_payload(
+			_inventory(
+				[_production_revoked_row(), _active_sibling_row()],
+				tenant_id="tenant-1",
+			),
+			context="test",
+		)
+		self.assertEqual(len(out["connections"]), 2)
+		revoked = out["connections"][0]
+		self.assertEqual(revoked["connection_status"], "revoked")
+		self.assertEqual(revoked["webhook_status"], "unsubscribed")
+		self.assertEqual(revoked["token_health"], "missing")
+		self.assertTrue(revoked["reconnection_required"])
+		self.assertEqual(
+			revoked["remote_unsubscribe_status"], "skipped_shared_instagram"
+		)
+
+	def test_production_incident_disconnect_disables_with_bytes_lock(self):
+		"""Exact incident shape: revoke + shared Instagram + Redis bytes lock value."""
+		revoked_inventory = _inventory(
+			[_production_revoked_row(), _active_sibling_row()]
+		)
+		active_gate = _inventory(
+			[
+				_connection(page_id="9001", page_name="Sandbox Page"),
+				_active_sibling_row(),
+			]
+		)
+		with patch.object(self.accounts, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.list_connections.side_effect = [
+				active_gate,
+				revoked_inventory,
+			]
+			oauth_cls.return_value.disconnect_page.return_value = self._disconnect_ok()
+			out = self.accounts.disconnect_facebook_page(page_id="9001")
+		self.assertTrue(out["ok"], out)
+		self.assertEqual(out["status"], "revoked")
+		self.assertNotEqual(out.get("error_code"), "disconnect_reconcile_incomplete")
+		self.assertIn("Instagram", out.get("warning") or "")
+		self.frappe.db.set_value.assert_called()
+		args = self.frappe.db.set_value.call_args
+		self.assertEqual(args.args[1], "CH-SANDBOX")
+		self.assertEqual(args.args[2]["status"], "Disconnected")
+		self.assertEqual(args.args[2]["is_enabled"], 0)
+		self.frappe.db.commit.assert_called()
+		self.assertEqual(oauth_cls.return_value.disconnect_page.call_count, 1)
+
+	def test_disconnect_skipped_shared_instagram_disables(self):
+		revoked = _inventory([_production_revoked_row()])
+		with patch.object(self.accounts, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.list_connections.side_effect = [
+				_inventory([_connection(page_id="9001", page_name="Sandbox Page")]),
+				revoked,
+			]
+			oauth_cls.return_value.disconnect_page.return_value = self._disconnect_ok(
+				webhook_unsubscribe="skipped_shared_instagram",
+				instagram_protection="shared",
+			)
+			out = self.accounts.disconnect_facebook_page(page_id="9001")
+		self.assertTrue(out["ok"])
+		self.frappe.db.set_value.assert_called()
+
+	def test_disconnect_remote_unsubscribe_failed_disables(self):
+		revoked = _inventory(
+			[
+				_production_revoked_row(
+					remote_unsubscribe_status="failed",
+					remote_unsubscribe_error="meta_error",
+				)
+			]
+		)
+		with patch.object(self.accounts, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.list_connections.side_effect = [
+				_inventory([_connection(page_id="9001", page_name="Sandbox Page")]),
+				revoked,
+			]
+			oauth_cls.return_value.disconnect_page.return_value = self._disconnect_ok(
+				webhook_unsubscribe="failed",
+				webhook_unsubscribe_error="meta_error",
+				instagram_protection="none",
+			)
+			out = self.accounts.disconnect_facebook_page(page_id="9001")
+		self.assertTrue(out["ok"])
+		self.assertIn("remote webhook cleanup", (out.get("warning") or "").lower())
+		self.frappe.db.set_value.assert_called()
+
+	def test_revoked_page_remains_in_inventory_and_disables(self):
+		# Revoked rows stay listed; missing-from-inventory must not be required.
+		revoked = _inventory([_production_revoked_row(), _active_sibling_row()])
+		with patch.object(self.accounts, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.list_connections.side_effect = [
+				_inventory([_connection(page_id="9001", page_name="Sandbox Page")]),
+				revoked,
+			]
+			oauth_cls.return_value.disconnect_page.return_value = self._disconnect_ok(
+				webhook_unsubscribe="ok",
+				instagram_protection="none",
+			)
+			out = self.accounts.disconnect_facebook_page(page_id="9001")
+		self.assertTrue(out["ok"])
+		self.assertIn("9001", [c["page_id"] for c in revoked["connections"]])
+		self.frappe.db.set_value.assert_called()
+
+	def test_sync_recovers_previously_revoked_without_disconnect_post(self):
+		revoked = _inventory([_production_revoked_row(), _active_sibling_row()])
+		with patch.object(self.accounts, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.list_connections.return_value = revoked
+			out = self.accounts.reconcile_facebook_connections()
+		self.assertTrue(out["ok"])
+		self.assertIn("9001", out["summary"]["disabled"])
+		self.assertNotIn("9002", out["summary"]["disabled"])
+		oauth_cls.return_value.disconnect_page.assert_not_called()
+		self.frappe.db.set_value.assert_called()
+		self.assertEqual(
+			self.frappe.db.set_value.call_args.args[1], "CH-SANDBOX"
+		)
+		self.frappe.db.commit.assert_called()
+
+	def test_sync_does_not_mutate_active_sibling(self):
+		def _get_value(doctype, filters=None, fieldname=None, as_dict=False, **kwargs):
+			page_id = filters.get("external_account_id") if isinstance(filters, dict) else None
+			if page_id == "9001":
+				return SimpleNamespace(
+					name="CH-SANDBOX",
+					channel_name="Sandbox Page",
+					status="Connected",
+					is_enabled=1,
+					external_account_id="9001",
+				)
+			if page_id == "9002":
+				return SimpleNamespace(
+					name="CH-SIBLING",
+					channel_name="Sibling Page",
+					status="Connected",
+					is_enabled=1,
+					external_account_id="9002",
+				)
+			return None
+
+		self.frappe.db.get_value.side_effect = _get_value
+		revoked = _inventory([_production_revoked_row(), _active_sibling_row()])
+		with patch.object(self.accounts, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.list_connections.return_value = revoked
+			out = self.accounts.reconcile_facebook_connections()
+		self.assertTrue(out["ok"])
+		self.assertIn("9001", out["summary"]["disabled"])
+		self.assertIn("9002", out["summary"]["connected"])
+		# Only the revoked page's Channel is written.
+		for call in self.frappe.db.set_value.call_args_list:
+			self.assertEqual(call.args[1], "CH-SANDBOX")
+
+	def test_inventory_get_remains_read_only_for_revoked(self):
+		with patch.object(self.accounts, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.list_connections.return_value = _inventory(
+				[_production_revoked_row(), _active_sibling_row()]
+			)
+			out = self.accounts.list_facebook_connections()
+		self.assertTrue(out["ok"])
+		self.assertTrue(out.get("read_only"))
+		self.frappe.db.set_value.assert_not_called()
+		self.frappe.db.commit.assert_not_called()
+		oauth_cls.return_value.disconnect_page.assert_not_called()
+
+	def test_bytes_lock_ownership_still_allows_mutation(self):
+		token, status = self.pages._acquire_connect_lock("tenant-1", "9001")
+		self.assertEqual(status, self.pages.LOCK_ACQUIRED)
+		self.assertTrue(
+			self.pages._owns_connect_lock("tenant-1", "9001", token)
+		)
+		# Raw get returns bytes in this fixture; ownership must still decode.
+		raw = self.frappe.cache().get(
+			self.frappe.cache().make_key(
+				self.pages._connect_lock_key("tenant-1", "9001")
+			)
+		)
+		self.assertIsInstance(raw, bytes)
+
+	def test_history_preserved_flag_on_incident_disconnect(self):
+		revoked = _inventory([_production_revoked_row()])
+		with patch.object(self.accounts, "FacebookOAuthConnector") as oauth_cls:
+			oauth_cls.return_value.list_connections.side_effect = [
+				_inventory([_connection(page_id="9001", page_name="Sandbox Page")]),
+				revoked,
+			]
+			oauth_cls.return_value.disconnect_page.return_value = self._disconnect_ok()
+			out = self.accounts.disconnect_facebook_page(page_id="9001")
+		self.assertTrue(out["ok"])
+		self.assertTrue(out.get("history_preserved"))
+		# Disable only — never delete Channel / conversations.
+		self.assertEqual(self.frappe.db.set_value.call_args.args[0], "Omnichannel Channel")
+		self.assertNotIn("delete", str(self.frappe.db.method_calls).lower())
 
 
 class TestConnectedAccountsUiSource(unittest.TestCase):

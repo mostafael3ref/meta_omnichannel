@@ -180,6 +180,23 @@ def _release_connect_lock(tenant_id: str, page_id: str, token: str | None) -> No
 		pass
 
 
+def _decode_connect_lock_value(value: Any) -> str | None:
+	"""Normalize Redis lock values for ownership checks.
+
+	Frappe ``cache.get`` / redis-py may return ``bytes`` for raw ``SET`` values.
+	Comparing bytes to the str ownership token must not report a false lock loss.
+	"""
+	if value is None:
+		return None
+	if isinstance(value, bytes):
+		try:
+			return value.decode()
+		except Exception:
+			return None
+	text = str(value)
+	return text if text else None
+
+
 def _owns_connect_lock(tenant_id: str, page_id: str, token: str | None) -> bool:
 	"""True when Redis still holds ``token`` for this page connect lock."""
 	if not token or not tenant_id or not page_id:
@@ -188,7 +205,7 @@ def _owns_connect_lock(tenant_id: str, page_id: str, token: str | None) -> bool:
 	try:
 		cache = frappe.cache()
 		raw_key = cache.make_key(logical) if hasattr(cache, "make_key") else logical
-		return cache.get(raw_key) == token
+		return _decode_connect_lock_value(cache.get(raw_key)) == str(token)
 	except Exception:
 		return False
 
