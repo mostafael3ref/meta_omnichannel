@@ -81,20 +81,66 @@ def normalize_instagram_external_message_id(raw_id: str) -> str:
 	return f"{_LONG_ID_PREFIX}{digest}"
 
 
-def _ensure_instagram_channel(account_id: str) -> str:
+def _ensure_instagram_channel(
+	account_id: str,
+	username: str | None = None,
+	account_name: str | None = None,
+	*,
+	reactivate: bool = False,
+) -> str:
+	"""Return Omnichannel Channel for Instagram ``account_id``.
+
+	``reactivate=True`` is reserved for authorized connect flows. Sync/inbound
+	must not silently reconnect a Disconnected Channel.
+	"""
+	account_id = (account_id or "").strip()
+	if not account_id:
+		frappe.throw("Instagram account id is required", frappe.ValidationError)
+
+	explicit_display = (
+		str(account_name or "").strip()
+		or (f"@{username.strip()}" if str(username or "").strip() else "")
+	)
+	fallback_display = f"Instagram Account {account_id}"
 	existing = frappe.db.get_value(
 		"Omnichannel Channel",
 		{"provider": PROVIDER, "external_account_id": account_id},
-		"name",
+		["name", "channel_name", "external_account_name", "status", "is_enabled"],
+		as_dict=True,
 	)
 	if existing:
-		return existing
+		patch: dict[str, Any] = {}
+		# Only refresh display fields when connect/onboarding supplies a name.
+		if explicit_display and (existing.channel_name or "") != explicit_display:
+			patch["channel_name"] = explicit_display
+		if explicit_display and (existing.external_account_name or "") != explicit_display:
+			patch["external_account_name"] = explicit_display
+		if reactivate:
+			if (existing.status or "") != "Connected":
+				patch["status"] = "Connected"
+			if not cint(existing.is_enabled):
+				patch["is_enabled"] = 1
+		if patch:
+			frappe.db.set_value(
+				"Omnichannel Channel",
+				existing.name,
+				patch,
+				update_modified=False,
+			)
+		return existing.name
+	if not reactivate:
+		frappe.throw(
+			"Instagram account is not linked for write",
+			frappe.ValidationError,
+		)
+	display = explicit_display or fallback_display
 	doc = frappe.get_doc(
 		{
 			"doctype": "Omnichannel Channel",
-			"channel_name": f"Instagram Account {account_id}",
+			"channel_name": display,
 			"provider": PROVIDER,
 			"external_account_id": account_id,
+			"external_account_name": display,
 			"status": "Connected",
 			"is_enabled": 1,
 		}
@@ -129,7 +175,23 @@ def upsert_instagram_conversation(row: dict[str, Any]) -> str | None:
 	if not account_id or not sender_id:
 		return None
 
-	channel = _ensure_instagram_channel(account_id)
+	# Sync must not create/reactivate Channels; only update when already Connected.
+	existing_channel = frappe.db.get_value(
+		"Omnichannel Channel",
+		{"provider": PROVIDER, "external_account_id": account_id},
+		["name", "status", "is_enabled"],
+		as_dict=True,
+	)
+	if not existing_channel:
+		return None
+	if (existing_channel.status or "") != "Connected" or not cint(
+		existing_channel.is_enabled
+	):
+		return None
+	try:
+		channel = _ensure_instagram_channel(account_id, reactivate=False)
+	except Exception:
+		return None
 	key = instagram_thread_key(account_id, sender_id)
 	name = frappe.db.get_value("Omnichannel Conversation", {"external_thread_key": key}, "name")
 

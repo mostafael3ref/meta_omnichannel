@@ -15,6 +15,9 @@ frappe.provide("meta_omnichannel.settings_form");
 	var ensureInFlight = null;
 	var connectBusy = false;
 	var activeConnectToken = null;
+	var igEnsureInFlight = null;
+	var igConnectBusy = false;
+	var igActiveConnectToken = null;
 
 	sf.helpersReady = function (oauth) {
 		return !!(
@@ -26,9 +29,24 @@ frappe.provide("meta_omnichannel.settings_form");
 		);
 	};
 
+	sf.instagramHelpersReady = function (oauth) {
+		return !!(
+			oauth &&
+			typeof oauth.interpretPrepareResponse === "function" &&
+			typeof oauth.isPrepareInFlight === "function" &&
+			typeof oauth.setPrepareInFlight === "function" &&
+			typeof oauth.isApprovedInstagramLoginUrl === "function"
+		);
+	};
+
 	sf.getFacebookOAuthHelpers = function () {
 		var root = window.meta_omnichannel;
 		return (root && root.facebook_oauth) || null;
+	};
+
+	sf.getInstagramOAuthHelpers = function () {
+		var root = window.meta_omnichannel;
+		return (root && root.instagram_oauth) || null;
 	};
 
 	/**
@@ -142,6 +160,9 @@ frappe.provide("meta_omnichannel.settings_form");
 		connectBusy = false;
 		ensureInFlight = null;
 		activeConnectToken = null;
+		igConnectBusy = false;
+		igEnsureInFlight = null;
+		igActiveConnectToken = null;
 	};
 
 	sf._getConnectBusyForTests = function () {
@@ -150,6 +171,196 @@ frappe.provide("meta_omnichannel.settings_form");
 
 	sf._getEnsureInFlightForTests = function () {
 		return ensureInFlight;
+	};
+
+	sf.ensureInstagramOAuthHelpers = function (opts) {
+		opts = opts || {};
+		var timeoutMs =
+			typeof opts.timeoutMs === "number" ? opts.timeoutMs : sf.ASSET_LOAD_TIMEOUT_MS;
+
+		var existing = sf.getInstagramOAuthHelpers();
+		if (sf.instagramHelpersReady(existing)) {
+			return Promise.resolve(existing);
+		}
+		if (igEnsureInFlight) {
+			return igEnsureInFlight;
+		}
+
+		var pending = new Promise(function (resolve, reject) {
+			var settled = false;
+			var timer = null;
+
+			var clearTimer = function () {
+				if (timer != null) {
+					clearTimeout(timer);
+					timer = null;
+				}
+			};
+
+			var releasePending = function () {
+				if (igEnsureInFlight === pending) {
+					igEnsureInFlight = null;
+				}
+			};
+
+			var finishOk = function () {
+				if (settled) {
+					return;
+				}
+				clearTimer();
+				var oauth = sf.getInstagramOAuthHelpers();
+				if (sf.instagramHelpersReady(oauth)) {
+					settled = true;
+					releasePending();
+					resolve(oauth);
+					return;
+				}
+				settled = true;
+				releasePending();
+				reject(new Error("helpers_missing_after_load"));
+			};
+
+			var finishErr = function (err) {
+				if (settled) {
+					return;
+				}
+				clearTimer();
+				settled = true;
+				releasePending();
+				reject(err || new Error("helpers_asset_load_failed"));
+			};
+
+			timer = setTimeout(function () {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				timer = null;
+				releasePending();
+				reject(new Error("helpers_asset_load_timeout"));
+			}, timeoutMs);
+
+			try {
+				var req = frappe.require(sf.DESK_OAUTH_BUNDLE);
+				if (req && typeof req.then === "function") {
+					req
+						.then(function () {
+							finishOk();
+						})
+						.catch(function (err) {
+							finishErr(err);
+						});
+				} else {
+					finishErr(new Error("frappe_require_unavailable"));
+				}
+			} catch (e) {
+				finishErr(e);
+			}
+		});
+
+		igEnsureInFlight = pending;
+		return pending;
+	};
+
+	sf.runConnectInstagramAccount = function (opts) {
+		opts = opts || {};
+		var ready = sf.getInstagramOAuthHelpers();
+		if (sf.instagramHelpersReady(ready) && ready.isPrepareInFlight()) {
+			frappe.show_alert({
+				message: __("Instagram authorization prepare is already in progress."),
+				indicator: "orange",
+			});
+			return Promise.resolve({ status: "already_in_flight" });
+		}
+		if (igConnectBusy) {
+			frappe.show_alert({
+				message: __("Instagram authorization prepare is already in progress."),
+				indicator: "orange",
+			});
+			return Promise.resolve({ status: "busy" });
+		}
+
+		igConnectBusy = true;
+		var connectToken = {};
+		igActiveConnectToken = connectToken;
+
+		return sf
+			.ensureInstagramOAuthHelpers({ timeoutMs: opts.timeoutMs })
+			.then(function (oauth) {
+				if (igActiveConnectToken !== connectToken) {
+					return { status: "superseded" };
+				}
+				if (oauth.isPrepareInFlight()) {
+					frappe.show_alert({
+						message: __("Instagram authorization prepare is already in progress."),
+						indicator: "orange",
+					});
+					return { status: "already_in_flight" };
+				}
+
+				oauth.setPrepareInFlight(true);
+				return new Promise(function (resolve) {
+					frappe.call({
+						method: "meta_omnichannel.onboarding.instagram_oauth.begin_instagram_connect",
+						args: {},
+						freeze: true,
+						freeze_message: __("Preparing Instagram authorization..."),
+						callback: function (r) {
+							oauth.setPrepareInFlight(false);
+							var payload = (r && r.message) || {};
+							if (payload.api_key || payload.connector_api_key) {
+								delete payload.api_key;
+								delete payload.connector_api_key;
+							}
+							var decision = oauth.interpretPrepareResponse(payload);
+							frappe.msgprint({
+								title: decision.title,
+								indicator: decision.indicator,
+								message: frappe.utils.escape_html(decision.message),
+							});
+							if (decision.navigate && decision.login_url) {
+								window.location.assign(decision.login_url);
+							}
+							resolve({ status: "prepared", decision: decision, payload: payload });
+						},
+						error: function () {
+							oauth.setPrepareInFlight(false);
+							frappe.msgprint({
+								title: __("Instagram Authorization"),
+								indicator: "red",
+								message: __("Could not prepare Instagram authorization."),
+							});
+							resolve({ status: "rpc_error" });
+						},
+					});
+				});
+			})
+			.catch(function (err) {
+				var timedOut =
+					err &&
+					(err.message === "helpers_asset_load_timeout" ||
+						String(err.message || err).indexOf("helpers_asset_load_timeout") >= 0);
+				frappe.msgprint({
+					title: __("Instagram Authorization"),
+					indicator: "red",
+					message: timedOut
+						? __(
+								"Instagram OAuth Desk helpers timed out while loading. Click Connect Instagram again to retry. If this continues, rebuild meta_omnichannel assets (bench build --app meta_omnichannel)."
+						  )
+						: __(
+								"Instagram OAuth Desk helpers could not be loaded. Hard-reload Desk, then try again. If this continues, rebuild meta_omnichannel assets (bench build --app meta_omnichannel)."
+						  ),
+				});
+				return {
+					status: timedOut ? "helpers_timeout" : "helpers_unavailable",
+				};
+			})
+			.finally(function () {
+				if (igActiveConnectToken === connectToken) {
+					igConnectBusy = false;
+					igActiveConnectToken = null;
+				}
+			});
 	};
 
 	sf.runConnectMetaAccount = function (opts) {
@@ -341,23 +552,66 @@ frappe.provide("meta_omnichannel.settings_form");
 		}
 		body.html(
 			'<p class="text-muted mo-ca-loading">' +
-				sf.escape(__("Loading connected Facebook Pages…")) +
+				sf.escape(__("Loading connected accounts…")) +
 				"</p>"
 		);
+
+		var facebookPayload = null;
+		var instagramPayload = null;
+		var facebookDone = false;
+		var instagramDone = false;
+
+		var finish = function () {
+			if (!facebookDone || !instagramDone) {
+				return;
+			}
+			sf.renderConnectedAccountsBody(frm, {
+				facebook: facebookPayload,
+				instagram: instagramPayload,
+			});
+		};
+
 		frappe.call({
 			method: "meta_omnichannel.onboarding.facebook_accounts.list_facebook_connections",
 			args: {},
 			callback: function (r) {
-				var payload = (r && r.message) || {};
-				sf.renderConnectedAccountsBody(frm, payload);
+				facebookPayload = (r && r.message) || {};
+				facebookDone = true;
+				finish();
 			},
 			error: function () {
-				sf.renderConnectedAccountsBody(frm, {
+				facebookPayload = {
 					ok: false,
-					error: __("Could not load connected accounts."),
+					error: __("Could not load Facebook connected accounts."),
 					error_code: "rpc_error",
 					retryable: true,
-				});
+					connections: [],
+				};
+				facebookDone = true;
+				finish();
+			},
+		});
+
+		frappe.call({
+			method: "meta_omnichannel.onboarding.instagram_accounts.list_instagram_connections",
+			args: {},
+			callback: function (r) {
+				instagramPayload = (r && r.message) || {};
+				instagramDone = true;
+				finish();
+			},
+			error: function () {
+				instagramPayload = {
+					ok: false,
+					error: __("Could not load Instagram connected accounts."),
+					error_code: "rpc_error",
+					retryable: true,
+					connections: [],
+					read_only: true,
+					manage_actions_enabled: false,
+				};
+				instagramDone = true;
+				finish();
 			},
 		});
 	};
@@ -414,37 +668,189 @@ frappe.provide("meta_omnichannel.settings_form");
 		}
 		body.empty();
 		sf.loadDeletionJobs(frm);
-		if (!payload || !payload.ok) {
-			var err =
-				(payload && (payload.error || payload.message)) ||
-				__("Could not load connected accounts.");
+
+		// Backward-compatible: single Facebook payload still renders as before.
+		var facebook =
+			payload && payload.facebook
+				? payload.facebook
+				: payload && payload.connections && !payload.instagram
+					? payload
+					: payload && payload.facebook === undefined && payload.ok !== undefined
+						? payload
+						: null;
+		var instagram = (payload && payload.instagram) || null;
+
+		body.append($('<h4 style="margin-top:0.5rem;"></h4>').text(__("Facebook")));
+		if (!facebook || !facebook.ok) {
+			var fbErr =
+				(facebook && (facebook.error || facebook.message)) ||
+				__("Could not load Facebook connected accounts.");
 			body.append(
-				$('<div class="alert alert-danger" role="alert"></div>').text(err)
+				$('<div class="alert alert-danger" role="alert"></div>').text(fbErr)
 			);
-			if (payload && payload.retryable !== false) {
-				var retry = $('<button type="button" class="btn btn-primary btn-sm"></button>').text(
-					__("Retry")
-				);
-				retry.on("click", function () {
+			if (facebook && facebook.retryable !== false) {
+				var retryFb = $(
+					'<button type="button" class="btn btn-primary btn-sm"></button>'
+				).text(__("Retry"));
+				retryFb.on("click", function () {
 					sf.loadConnectedAccounts(frm, { force: true });
 				});
-				body.append(retry);
+				body.append(retryFb);
 			}
-			return;
+		} else {
+			var fbRows = facebook.connections || [];
+			if (!fbRows.length) {
+				body.append(
+					$('<div class="alert alert-info" role="status"></div>').text(
+						__(
+							"No Facebook Pages are connected yet. Use Connect Facebook to authorize a Page."
+						)
+					)
+				);
+			} else {
+				fbRows.forEach(function (row) {
+					body.append(sf.buildConnectionCard(frm, row));
+				});
+			}
 		}
-		var rows = payload.connections || [];
-		if (!rows.length) {
+
+		body.append($('<h4 style="margin-top:1.25rem;"></h4>').text(__("Instagram")));
+		if (!instagram || !instagram.ok) {
+			var igErr =
+				(instagram && (instagram.error || instagram.message)) ||
+				__("Could not load Instagram connected accounts.");
 			body.append(
-				$('<div class="alert alert-info" role="status"></div>').text(
-					__(
-						"No Facebook Pages are connected yet. Use Connect Facebook to authorize a Page."
+				$('<div class="alert alert-danger" role="alert"></div>').text(igErr)
+			);
+			if (!instagram || instagram.retryable !== false) {
+				var retryIg = $(
+					'<button type="button" class="btn btn-default btn-sm"></button>'
+				).text(__("Retry Instagram"));
+				retryIg.on("click", function () {
+					sf.loadConnectedAccounts(frm, { force: true });
+				});
+				body.append(retryIg);
+			}
+		} else {
+			if (instagram.message) {
+				body.append(
+					$('<p class="text-muted" style="margin:0.35rem 0 0.75rem;"></p>').text(
+						instagram.message
+					)
+				);
+			}
+			var igRows = instagram.connections || [];
+			if (!igRows.length) {
+				body.append(
+					$('<div class="alert alert-info" role="status"></div>').text(
+						__(
+							"No Instagram accounts are connected yet. Use Connect Instagram to authorize an account."
+						)
+					)
+				);
+			} else {
+				igRows.forEach(function (row) {
+					body.append(sf.buildInstagramConnectionCard(frm, row));
+				});
+			}
+		}
+	};
+
+	sf.buildInstagramConnectionCard = function (frm, row) {
+		var card = $(
+			'<div class="mo-ca-card mo-ca-card-instagram" style="border: 1px solid var(--border-color, #d1d8dd); border-radius: 6px; padding: 0.85rem 1rem; margin: 0.75rem 0;"></div>'
+		);
+		var head = $(
+			'<div class="mo-ca-card-head" style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:flex-start; justify-content:space-between;"></div>'
+		);
+		var meta = $('<div class="mo-ca-meta" style="min-width:12rem; flex:1;"></div>');
+		var label =
+			row.username
+				? "@" + String(row.username)
+				: row.name || row.account_id || "";
+		meta.append(
+			$('<div style="display:flex; align-items:center; gap:0.5rem;"></div>')
+				.append(
+					$(
+						'<span class="mo-ca-ig-icon" aria-hidden="true" style="display:inline-flex; width:1.35rem; height:1.35rem; border-radius:3px; background:#e1306c; color:#fff; font-weight:700; font-size:0.75rem; align-items:center; justify-content:center;">IG</span>'
 					)
 				)
+				.append($("<strong></strong>").text(label))
+		);
+		meta.append(
+			$('<div class="text-muted" style="margin-top:0.25rem;"></div>').html(
+				__("Account ID") + ": <code>" + sf.escape(row.account_id || "") + "</code>"
+			)
+		);
+		meta.append(
+			$("<div></div>").text(
+				__("Status") + ": " + __(String(row.connection_status || ""))
+			)
+		);
+		meta.append(
+			$("<div></div>").text(
+				__("Token health") + ": " + __(String(row.token_health || "unknown"))
+			)
+		);
+		meta.append(
+			$("<div></div>").text(
+				__("Webhook") + ": " + __(String(row.webhook_status || "unknown"))
+			)
+		);
+		if (row.channel && row.channel.name) {
+			meta.append(
+				$('<div class="text-muted"></div>').text(
+					__("Local channel") +
+						": " +
+						row.channel.name +
+						" (" +
+						__(String(row.channel.status || "")) +
+						")"
+				)
 			);
-			return;
 		}
-		rows.forEach(function (row) {
-			body.append(sf.buildConnectionCard(frm, row));
+		head.append(meta);
+
+		var actions = $('<div class="mo-ca-actions" style="display:flex; gap:0.35rem; flex-wrap:wrap;"></div>');
+		var details = $(
+			'<button type="button" class="btn btn-default btn-sm"></button>'
+		).text(__("Connection Details"));
+		details.on("click", function () {
+			sf.showInstagramConnectionDetails(row);
+		});
+		actions.append(details);
+		head.append(actions);
+		card.append(head);
+		card.append(
+			$('<div class="text-muted" style="margin-top:0.5rem; font-size:0.9em;"></div>').text(
+				__(
+					"Instagram management (disconnect, reconnect, permanent delete) is not available in this phase."
+				)
+			)
+		);
+		return card;
+	};
+
+	sf.showInstagramConnectionDetails = function (row) {
+		var lines = [
+			__("Username") + ": " + (row.username ? "@" + row.username : row.name || ""),
+			__("Account ID") + ": " + (row.account_id || ""),
+			__("Status") + ": " + (row.connection_status || ""),
+			__("Token health") + ": " + (row.token_health || ""),
+			__("Webhook") + ": " + (row.webhook_status || ""),
+		];
+		if (row.channel && row.channel.name) {
+			lines.push(__("Local channel") + ": " + row.channel.name);
+			lines.push(__("Channel status") + ": " + (row.channel.status || ""));
+		}
+		frappe.msgprint({
+			title: __("Instagram Connection Details"),
+			indicator: "blue",
+			message: lines
+				.map(function (line) {
+					return "<div>" + sf.escape(line) + "</div>";
+				})
+				.join(""),
 		});
 	};
 
@@ -1034,7 +1440,7 @@ frappe.ui.form.on("Omnichannel Settings", {
 		frm.add_custom_button(
 			__("Connect Instagram"),
 			() => {
-				meta_omnichannel.settings_form.showConnectionComingSoon("Connect Instagram");
+				meta_omnichannel.settings_form.runConnectInstagramAccount();
 			},
 			connect_group
 		);

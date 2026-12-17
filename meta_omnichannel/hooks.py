@@ -31,10 +31,14 @@ add_to_apps_screen = [
 ]
 
 website_route_rules = [
-	# Facebook OAuth return must win over the inbox catch-all.
+	# Provider OAuth returns must win over the inbox catch-all.
 	{
 		"from_route": "/omnichannel/facebook/oauth/return",
 		"to_route": "facebook_oauth_return",
+	},
+	{
+		"from_route": "/omnichannel/instagram/oauth/return",
+		"to_route": "instagram_oauth_return",
 	},
 	{"from_route": "/omnichannel/<path:app_path>", "to_route": "omnichannel"},
 	{"from_route": "/omnichannel", "to_route": "omnichannel"},

@@ -1,0 +1,399 @@
+{% extends "templates/web.html" %}
+
+{% block title %}{{ _("Instagram Authorization") }}{% endblock %}
+
+{% block page_content %}
+{% set r = result or {} %}
+{% set status = (r.status or "failed") | e %}
+{% set alert_kind = "success" if r.ok else ("warning" if status in ("pending", "expired") else "danger") %}
+{% set can_continue = r.ok and r.authorization_complete and r.commercial_onboarding_ready and r.session_id %}
+
+<div class="instagram-oauth-return" style="max-width: 42rem; margin: 2rem auto; padding: 0 1rem; overflow-x: hidden; word-break: break-word;"
+	data-session-id="{{ (r.session_id or '') | e }}"
+	data-can-continue="{{ '1' if can_continue else '0' }}">
+  <h1>{{ _("Instagram Authorization") }}</h1>
+  <p class="text-muted">
+    {{ _("This page continues Instagram commercial onboarding for this ERPNext site.") }}
+    {{ _("Messaging delivery is not verified during connect.") }}
+  </p>
+
+  <div class="alert alert-{{ alert_kind }}" role="status" id="ig-oauth-auth-alert">
+    <p><strong>{{ _("Authorization status") }}:</strong> {{ status }}</p>
+    {% if r.message %}
+    <p>{{ r.message | e }}</p>
+    {% elif r.error %}
+    <p>{{ r.error | e }}</p>
+    {% endif %}
+    {% if status == "pending" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Authorization is still pending. Sessions expire after about 10 minutes. Use Check status again if you just finished Meta login.") }}
+    </p>
+    {% elif status == "expired" or r.error_code == "session_not_bound" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("This OAuth session is no longer valid. Start Connect Instagram again from Omnichannel Settings.") }}
+    </p>
+    {% elif status == "cancelled" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Authorization was cancelled in Meta. You can try again from Omnichannel Settings.") }}
+    </p>
+    {% elif r.error_code == "missing_required_permissions" or (r.authorization_complete and not r.commercial_onboarding_ready) %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Required Instagram permissions are missing or App Review is incomplete. The account was not connected.") }}
+    </p>
+    {% elif status == "authorized" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Instagram authorization succeeded. Confirm an Instagram account below.") }}
+    </p>
+    {% endif %}
+  </div>
+
+  {% if r.missing_required_permissions %}
+  <div class="alert alert-warning" role="status">
+    <p><strong>{{ _("Missing required permissions") }}</strong></p>
+    <ul>
+      {% for perm in r.missing_required_permissions %}
+      <li><code>{{ perm | e }}</code></li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <div id="ig-account-onboarding" style="margin: 1.25rem 0;">
+    <h2 style="font-size: 1.1rem;">{{ _("Account connection") }}</h2>
+    <p id="ig-account-phase" class="text-muted">
+      {% if can_continue %}
+      {{ _("Preparing Instagram account discovery…") }}
+      {% else %}
+      {{ _("Account discovery starts after Instagram authorization is complete and commercial onboarding is ready.") }}
+      {% endif %}
+    </p>
+    <div id="ig-account-list" style="display: none; margin: 0.75rem 0;"></div>
+    <div id="ig-account-actions" style="margin: 0.75rem 0;"></div>
+    <div id="ig-account-status" class="alert" style="display: none;" role="status"></div>
+  </div>
+
+  <h2 style="font-size: 1.1rem;">{{ _("What this means") }}</h2>
+  <dl>
+    <dt>{{ _("Instagram authorization complete") }}</dt>
+    <dd>{{ _("Yes") if r.authorization_complete else _("No") }}</dd>
+    <dt>{{ _("Commercial onboarding ready") }}</dt>
+    <dd>{{ _("Yes") if r.commercial_onboarding_ready else _("No") }}</dd>
+    <dt>{{ _("Access token present") }}</dt>
+    <dd>{{ _("Yes") if r.has_access_token else _("No") }}</dd>
+  </dl>
+
+  <p style="margin-top: 1.5rem;">
+    <a class="btn btn-default" href="{{ refresh_url | e }}">{{ _("Check status again") }}</a>
+    <a class="btn btn-primary" href="{{ settings_route | e }}">{{ _("Back to Omnichannel Settings") }}</a>
+    <a class="btn btn-default" href="{{ inbox_route | e }}" target="_blank" rel="noopener">{{ _("Open Inbox") }}</a>
+  </p>
+</div>
+
+<script>
+(function () {
+	"use strict";
+
+	/**
+	 * Website pages may not expose Desk translators.
+	 * Prefer frappe._ when present; otherwise return English.
+	 * Do not touch Desk global translator symbols (Frappe safe_render).
+	 */
+	function t(msg) {
+		var text = msg == null ? "" : String(msg);
+		try {
+			var fr =
+				typeof window !== "undefined" && window.frappe
+					? window.frappe
+					: typeof frappe !== "undefined"
+						? frappe
+						: null;
+			if (fr && typeof fr._ === "function") {
+				return fr._(text);
+			}
+		} catch (e1) {
+			/* ignore */
+		}
+		return text;
+	}
+
+	var root = document.querySelector(".instagram-oauth-return");
+	if (!root) {
+		return;
+	}
+
+	var sessionId = root.getAttribute("data-session-id") || "";
+	var canContinue = root.getAttribute("data-can-continue") === "1";
+	var listEl = document.getElementById("ig-account-list");
+	var actionsEl = document.getElementById("ig-account-actions");
+	var phaseEl = document.getElementById("ig-account-phase");
+	var statusEl = document.getElementById("ig-account-status");
+	var settingsRoute = {{ settings_route | tojson }};
+	var selectionToken = null;
+	var selectedAccountId = null;
+	var FRAPPE_WAIT_MS = 15000;
+	var FRAPPE_POLL_MS = 100;
+
+	function esc(value) {
+		var d = document.createElement("div");
+		d.textContent = value == null ? "" : String(value);
+		return d.innerHTML;
+	}
+
+	function setStatus(kind, message) {
+		if (!statusEl) {
+			return;
+		}
+		statusEl.style.display = "block";
+		statusEl.className = "alert alert-" + (kind || "info");
+		statusEl.innerHTML = "<p>" + esc(message) + "</p>";
+	}
+
+	function setPhase(text) {
+		if (phaseEl) {
+			phaseEl.textContent = text || "";
+		}
+	}
+
+	function frappeCallReady() {
+		return !!(
+			typeof window !== "undefined" &&
+			window.frappe &&
+			typeof window.frappe.call === "function"
+		);
+	}
+
+	function waitForFrappeCall(opts) {
+		opts = opts || {};
+		var timeoutMs =
+			typeof opts.timeoutMs === "number" ? opts.timeoutMs : FRAPPE_WAIT_MS;
+		var pollMs = typeof opts.pollMs === "number" ? opts.pollMs : FRAPPE_POLL_MS;
+
+		return new Promise(function (resolve, reject) {
+			if (frappeCallReady()) {
+				resolve(window.frappe);
+				return;
+			}
+			var started = Date.now();
+			var timer = null;
+			var finish = function (ok, value) {
+				if (timer != null) {
+					clearInterval(timer);
+					timer = null;
+				}
+				if (ok) {
+					resolve(value);
+				} else {
+					reject(value || new Error("frappe_call_timeout"));
+				}
+			};
+			timer = setInterval(function () {
+				if (frappeCallReady()) {
+					finish(true, window.frappe);
+					return;
+				}
+				if (Date.now() - started >= timeoutMs) {
+					finish(false, new Error("frappe_call_timeout"));
+				}
+			}, pollMs);
+		});
+	}
+
+	function discover() {
+		if (!canContinue || !sessionId) {
+			return;
+		}
+		setPhase(t("Discovering Instagram accounts…"));
+		waitForFrappeCall()
+			.then(function (fr) {
+				fr.call({
+					method:
+						"meta_omnichannel.onboarding.instagram_accounts.discover_instagram_accounts",
+					args: { session_id: sessionId },
+					callback: function (r) {
+						var payload = (r && r.message) || {};
+						if (
+							!payload.ok &&
+							payload.error_code === "missing_required_permissions"
+						) {
+							setPhase(
+								t("Commercial onboarding is blocked by missing permissions.")
+							);
+							setStatus(
+								"warning",
+								payload.error ||
+									t("Missing required Instagram permissions.")
+							);
+							return;
+						}
+						if (!payload.ok) {
+							setPhase(t("Could not discover Instagram accounts."));
+							setStatus(
+								"danger",
+								payload.error || t("Account discovery failed.")
+							);
+							return;
+						}
+						selectionToken = payload.selection_token || null;
+						var accounts = payload.accounts || [];
+						if (!accounts.length) {
+							setPhase(
+								t(
+									"No Instagram accounts were returned for this authorization."
+								)
+							);
+							listEl.style.display = "none";
+							return;
+						}
+						setPhase(
+							t(
+								"Select an Instagram account, then confirm. Confirmation is required even for a single account."
+							)
+						);
+						var html = '<div class="list-group">';
+						accounts.forEach(function (row) {
+							var id = String(row.account_id || "");
+							var label = row.username
+								? "@" + row.username
+								: row.name || id;
+							html +=
+								'<label class="list-group-item" style="display:block;cursor:pointer;">' +
+								'<input type="radio" name="ig-account" value="' +
+								esc(id) +
+								'"> <strong>' +
+								esc(label) +
+								'</strong><br><span class="text-muted">' +
+								esc(id) +
+								"</span></label>";
+						});
+						html += "</div>";
+						listEl.innerHTML = html;
+						listEl.style.display = "block";
+						actionsEl.innerHTML =
+							'<button type="button" class="btn btn-primary" id="ig-confirm-account">' +
+							esc(t("Connect selected Instagram account")) +
+							"</button>";
+						var btn = document.getElementById("ig-confirm-account");
+						if (btn) {
+							btn.addEventListener("click", confirmSelected);
+						}
+					},
+					error: function () {
+						setPhase(t("Could not discover Instagram accounts."));
+						setStatus("danger", t("Account discovery request failed."));
+					},
+				});
+			})
+			.catch(function () {
+				setPhase(t("Could not discover Instagram accounts."));
+				setStatus(
+					"danger",
+					t("Desk helpers are not ready yet. Refresh this page and try again.")
+				);
+			});
+	}
+
+	function confirmSelected() {
+		var checked = listEl.querySelector('input[name="ig-account"]:checked');
+		if (!checked) {
+			setStatus("warning", t("Select an Instagram account before confirming."));
+			return;
+		}
+		selectedAccountId = checked.value;
+		if (!selectionToken || !selectedAccountId) {
+			setStatus(
+				"danger",
+				t("Account selection is incomplete. Discover accounts again.")
+			);
+			return;
+		}
+		setPhase(t("Connecting Instagram account…"));
+		waitForFrappeCall()
+			.then(function (fr) {
+				fr.call({
+					method:
+						"meta_omnichannel.onboarding.instagram_accounts.confirm_instagram_account",
+					args: {
+						selection_token: selectionToken,
+						account_id: selectedAccountId,
+					},
+					freeze: true,
+					freeze_message: t("Connecting Instagram account…"),
+					callback: function (r) {
+						var payload = (r && r.message) || {};
+						if (!payload.ok) {
+							setStatus(
+								"warning",
+								payload.error ||
+									t(
+										"Instagram connection did not finish. You can retry from Omnichannel Settings."
+									)
+							);
+							if (payload.reconcile_token) {
+								actionsEl.innerHTML =
+									'<button type="button" class="btn btn-primary" id="ig-retry-channel">' +
+									esc(t("Retry Channel creation")) +
+									"</button>";
+								var retry = document.getElementById("ig-retry-channel");
+								if (retry) {
+									retry.addEventListener("click", function () {
+										waitForFrappeCall().then(function (fr2) {
+											fr2.call({
+												method:
+													"meta_omnichannel.onboarding.instagram_accounts.retry_instagram_account_channel",
+												args: {
+													reconcile_token: payload.reconcile_token,
+												},
+												freeze: true,
+												callback: function (rr) {
+													var out = (rr && rr.message) || {};
+													if (out.ok) {
+														setStatus(
+															"success",
+															out.message ||
+																t("Instagram Channel ready.")
+														);
+														window.location.href = settingsRoute;
+													} else {
+														setStatus(
+															"danger",
+															out.error || t("Retry failed.")
+														);
+													}
+												},
+											});
+										});
+									});
+								}
+							}
+							return;
+						}
+						setStatus(
+							"success",
+							payload.message || t("Instagram account connected.")
+						);
+						window.setTimeout(function () {
+							window.location.href = settingsRoute;
+						}, 800);
+					},
+					error: function () {
+						setStatus(
+							"danger",
+							t("Could not complete Instagram account connection.")
+						);
+					},
+				});
+			})
+			.catch(function () {
+				setStatus(
+					"danger",
+					t("Desk helpers are not ready yet. Refresh this page and try again.")
+				);
+			});
+	}
+
+	if (canContinue) {
+		discover();
+	}
+})();
+</script>
+{% endblock %}

@@ -872,17 +872,22 @@ class TestFacebookOAuthDeskAssetSourceContracts(unittest.TestCase):
 		)
 		self.assertIn("showConnectionComingSoon", src)
 		self.assertIn("Connection setup coming soon.", src)
-		# Placeholders must not start Facebook OAuth / Connector prepare.
+		self.assertIn("runConnectInstagramAccount", src)
+		self.assertIn("begin_instagram_connect", src)
+		# Instagram uses its own OAuth entrypoint; WhatsApp remains Coming Soon.
 		instagram_block = src.split('__("Connect Instagram")', 1)[1].split(
 			'__("Connect WhatsApp")', 1
 		)[0]
 		whatsapp_block = src.split('__("Connect WhatsApp")', 1)[1].split(
 			'__("Rotate Inbound Notification Secret")', 1
 		)[0]
+		self.assertIn("runConnectInstagramAccount", instagram_block)
 		self.assertNotIn("runConnectMetaAccount", instagram_block)
 		self.assertNotIn("begin_meta_connect", instagram_block)
 		self.assertNotIn("runConnectMetaAccount", whatsapp_block)
 		self.assertNotIn("begin_meta_connect", whatsapp_block)
+		self.assertNotIn("runConnectInstagramAccount", whatsapp_block)
+		self.assertIn("showConnectionComingSoon", whatsapp_block)
 		# Preserve existing admin actions.
 		self.assertIn('__("Open Inbox")', src)
 		self.assertIn('__("Test Connection")', src)

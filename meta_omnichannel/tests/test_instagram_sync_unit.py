@@ -93,11 +93,24 @@ class TestInstagramSyncGating(unittest.TestCase):
 		self.assertEqual(finish.call_args.kwargs["status"], "Failed")
 
 	def test_processes_when_identity_fields_present(self):
-		channel_doc = MagicMock()
-		channel_doc.name = "CH-1"
+		channel = MagicMock()
+		channel.name = "CH-1"
+		channel.status = "Connected"
+		channel.is_enabled = 1
 		conv_doc = MagicMock()
 		conv_doc.name = "CONV-1"
-		self.frappe.get_doc.side_effect = [channel_doc, conv_doc]
+		self.frappe.get_doc.return_value = conv_doc
+
+		def _get_value(doctype, filters=None, fieldname=None, **kwargs):
+			if doctype == "Omnichannel Channel":
+				if kwargs.get("as_dict"):
+					return channel
+				return "CH-1"
+			if doctype == "Omnichannel Conversation":
+				return None
+			return None
+
+		self.frappe.db.get_value.side_effect = _get_value
 
 		adapter = MagicMock()
 		adapter.list_conversations.return_value = _envelope(
@@ -113,6 +126,25 @@ class TestInstagramSyncGating(unittest.TestCase):
 
 		self.assertTrue(result["ok"])
 		self.assertEqual(result["processed"], 1)
+		self.assertEqual(finish.call_args.kwargs["status"], "Success")
+
+	def test_skips_conversation_when_channel_missing(self):
+		self.frappe.db.get_value.side_effect = None
+		self.frappe.db.get_value.return_value = None
+		adapter = MagicMock()
+		adapter.list_conversations.return_value = _envelope(
+			[{"account_id": "IG_NEW", "sender_id": "IGSID_1"}]
+		)
+
+		with patch.object(self.sync, "InstagramConnectorAdapter", return_value=adapter), patch.object(
+			self.sync, "start_sync_log", return_value="LOG-SKIP"
+		), patch.object(self.sync, "finish_sync_log") as finish, patch.object(
+			self.sync, "get_logger", return_value=MagicMock()
+		):
+			result = self.sync.sync_instagram_conversations(limit=10)
+
+		self.assertTrue(result["ok"])
+		self.assertEqual(result["processed"], 0)
 		self.assertEqual(finish.call_args.kwargs["status"], "Success")
 
 
@@ -131,10 +163,25 @@ class TestInstagramUpsertOptionalFields(unittest.TestCase):
 		self.frappe.db.get_value.return_value = None
 
 	def _upsert(self, row, *, existing_name=None):
-		self.frappe.db.get_value.side_effect = [
-			"CH-EXISTING",  # channel lookup
-			existing_name,  # conversation lookup
-		]
+		channel = MagicMock()
+		channel.name = "CH-EXISTING"
+		channel.status = "Connected"
+		channel.is_enabled = 1
+		channel.channel_name = "Existing"
+		channel.external_account_name = "Existing"
+
+		def _get_value(doctype, filters=None, fieldname=None, **kwargs):
+			if doctype == "Omnichannel Channel":
+				if kwargs.get("as_dict"):
+					return channel
+				return "CH-EXISTING"
+			if doctype == "Omnichannel Conversation":
+				if kwargs.get("as_dict"):
+					return None
+				return existing_name
+			return None
+
+		self.frappe.db.get_value.side_effect = _get_value
 		if existing_name is None:
 			doc = MagicMock()
 			doc.name = "CONV-NEW"

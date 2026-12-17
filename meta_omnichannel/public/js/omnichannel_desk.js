@@ -165,3 +165,165 @@ meta_omnichannel.open_inbox = function () {
 
 	ns.__helpers_version__ = HELPERS_VERSION;
 })(meta_omnichannel.facebook_oauth);
+
+frappe.provide("meta_omnichannel.instagram_oauth");
+
+(function (ns) {
+	"use strict";
+
+	var HELPERS_VERSION = 1;
+	if (
+		ns.__helpers_version__ === HELPERS_VERSION &&
+		typeof ns.interpretPrepareResponse === "function" &&
+		typeof ns.isPrepareInFlight === "function" &&
+		typeof ns.setPrepareInFlight === "function" &&
+		typeof ns.isApprovedInstagramLoginUrl === "function"
+	) {
+		return;
+	}
+
+	// Keep host allowlist + path rules in sync with
+	// meta_omnichannel.instagram.oauth.is_approved_instagram_login_url
+	var APPROVED_META_LOGIN_HOSTS = {
+		"www.facebook.com": true,
+		"facebook.com": true,
+		"m.facebook.com": true,
+		"mbasic.facebook.com": true,
+	};
+	var APPROVED_INSTAGRAM_LOGIN_HOSTS = {
+		"www.instagram.com": true,
+		"instagram.com": true,
+	};
+	var META_OAUTH_DIALOG_PATH = /^(\/v\d+(?:\.\d+)?)?\/dialog\/oauth\/?$/i;
+	var INSTAGRAM_OAUTH_AUTHORIZE_PATH = /^\/oauth\/authorize\/?$/i;
+	var FLOW_MODE_ERPNEXT_RETURN = "erpnext_return";
+	var prepareInFlight = false;
+
+	ns.isApprovedInstagramLoginUrl = function (url) {
+		if (!url || typeof url !== "string") {
+			return false;
+		}
+		var text = url.trim();
+		if (!text || text.length > 2048) {
+			return false;
+		}
+		var parsed;
+		try {
+			parsed = new URL(text);
+		} catch (e) {
+			return false;
+		}
+		if ((parsed.protocol || "").toLowerCase() !== "https:") {
+			return false;
+		}
+		if (parsed.username || parsed.password) {
+			return false;
+		}
+		var host = (parsed.hostname || "").toLowerCase().replace(/\.$/, "");
+		var path = parsed.pathname || "";
+		if (APPROVED_META_LOGIN_HOSTS[host] && META_OAUTH_DIALOG_PATH.test(path)) {
+			return true;
+		}
+		if (APPROVED_INSTAGRAM_LOGIN_HOSTS[host] && INSTAGRAM_OAUTH_AUTHORIZE_PATH.test(path)) {
+			return true;
+		}
+		return false;
+	};
+
+	ns.shouldNavigateToLogin = function (payload) {
+		if (!payload || typeof payload !== "object") {
+			return false;
+		}
+		if (payload.erpnext_return_ready !== true) {
+			return false;
+		}
+		if (payload.ok !== true) {
+			return false;
+		}
+		var flow = String(payload.flow_mode || "")
+			.trim()
+			.toLowerCase();
+		if (flow !== FLOW_MODE_ERPNEXT_RETURN) {
+			return false;
+		}
+		return ns.isApprovedInstagramLoginUrl(payload.login_url);
+	};
+
+	ns.isPrepareInFlight = function () {
+		return prepareInFlight === true;
+	};
+
+	ns.setPrepareInFlight = function (value) {
+		prepareInFlight = value === true;
+	};
+
+	ns.interpretPrepareResponse = function (payload) {
+		payload = payload || {};
+		var message =
+			payload.message ||
+			payload.error ||
+			__("Instagram authorization prepare finished");
+		var flow = String(payload.flow_mode || "")
+			.trim()
+			.toLowerCase();
+
+		if (
+			payload.erpnext_return_ready !== true ||
+			payload.ok !== true ||
+			flow !== FLOW_MODE_ERPNEXT_RETURN
+		) {
+			var title = __("Instagram Authorization");
+			if (flow === "legacy" || payload.error_code === "legacy_flow_mode") {
+				title = __("ERPNext Return Not Enabled");
+				message =
+					payload.error ||
+					__(
+						"Instagram OAuth is running in legacy mode. Enable ENABLE_INSTAGRAM_OAUTH_ERPNEXT_RETURN on the Connector and register this site's return URL before connecting from ERPNext."
+					);
+			} else if (flow && flow !== FLOW_MODE_ERPNEXT_RETURN) {
+				title = __("ERPNext Return Not Enabled");
+				message =
+					payload.error ||
+					__(
+						"Unsupported Instagram OAuth flow mode. ERPNext return requires flow_mode=erpnext_return."
+					);
+			}
+			return {
+				navigate: false,
+				login_url: null,
+				indicator: "orange",
+				title: title,
+				message: message,
+				account_connection_status: payload.account_connection_status || "not_connected",
+			};
+		}
+
+		if (!ns.isApprovedInstagramLoginUrl(payload.login_url)) {
+			return {
+				navigate: false,
+				login_url: null,
+				indicator: "red",
+				title: __("Instagram Authorization"),
+				message: __(
+					"The Connector returned an invalid Instagram login URL. Navigation was blocked."
+				),
+				account_connection_status: payload.account_connection_status || "not_connected",
+			};
+		}
+
+		return {
+			navigate: true,
+			login_url: String(payload.login_url).trim(),
+			indicator: "green",
+			title: __("Instagram Authorization"),
+			message:
+				payload.message ||
+				__(
+					"Continue with Meta Unified Login. You will return to this site afterward to select an Instagram account. Messaging delivery is not verified in this step."
+				),
+			account_connection_status: payload.account_connection_status || "not_connected",
+		};
+	};
+
+	ns.__helpers_version__ = HELPERS_VERSION;
+})(meta_omnichannel.instagram_oauth);
