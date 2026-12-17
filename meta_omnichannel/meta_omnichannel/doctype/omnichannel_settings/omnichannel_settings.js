@@ -18,6 +18,9 @@ frappe.provide("meta_omnichannel.settings_form");
 	var igEnsureInFlight = null;
 	var igConnectBusy = false;
 	var igActiveConnectToken = null;
+	var waEnsureInFlight = null;
+	var waConnectBusy = false;
+	var waActiveConnectToken = null;
 
 	sf.helpersReady = function (oauth) {
 		return !!(
@@ -47,6 +50,22 @@ frappe.provide("meta_omnichannel.settings_form");
 	sf.getInstagramOAuthHelpers = function () {
 		var root = window.meta_omnichannel;
 		return (root && root.instagram_oauth) || null;
+	};
+
+	sf.whatsappHelpersReady = function (oauth) {
+		return !!(
+			oauth &&
+			typeof oauth.interpretPrepareResponse === "function" &&
+			typeof oauth.isPrepareInFlight === "function" &&
+			typeof oauth.setPrepareInFlight === "function" &&
+			typeof oauth.isApprovedWhatsAppLauncherUrl === "function" &&
+			typeof oauth.openLauncher === "function"
+		);
+	};
+
+	sf.getWhatsAppSignupHelpers = function () {
+		var root = window.meta_omnichannel;
+		return (root && root.whatsapp_signup) || null;
 	};
 
 	/**
@@ -163,6 +182,9 @@ frappe.provide("meta_omnichannel.settings_form");
 		igConnectBusy = false;
 		igEnsureInFlight = null;
 		igActiveConnectToken = null;
+		waConnectBusy = false;
+		waEnsureInFlight = null;
+		waActiveConnectToken = null;
 	};
 
 	sf._getConnectBusyForTests = function () {
@@ -363,6 +385,212 @@ frappe.provide("meta_omnichannel.settings_form");
 			});
 	};
 
+	sf.ensureWhatsAppSignupHelpers = function (opts) {
+		opts = opts || {};
+		var timeoutMs =
+			typeof opts.timeoutMs === "number" ? opts.timeoutMs : sf.ASSET_LOAD_TIMEOUT_MS;
+
+		var existing = sf.getWhatsAppSignupHelpers();
+		if (sf.whatsappHelpersReady(existing)) {
+			return Promise.resolve(existing);
+		}
+		if (waEnsureInFlight) {
+			return waEnsureInFlight;
+		}
+
+		var pending = new Promise(function (resolve, reject) {
+			var settled = false;
+			var timer = null;
+
+			var clearTimer = function () {
+				if (timer != null) {
+					clearTimeout(timer);
+					timer = null;
+				}
+			};
+
+			var releasePending = function () {
+				if (waEnsureInFlight === pending) {
+					waEnsureInFlight = null;
+				}
+			};
+
+			var finishOk = function () {
+				if (settled) {
+					return;
+				}
+				clearTimer();
+				var oauth = sf.getWhatsAppSignupHelpers();
+				if (sf.whatsappHelpersReady(oauth)) {
+					settled = true;
+					releasePending();
+					resolve(oauth);
+					return;
+				}
+				settled = true;
+				releasePending();
+				reject(new Error("helpers_missing_after_load"));
+			};
+
+			var finishErr = function (err) {
+				if (settled) {
+					return;
+				}
+				clearTimer();
+				settled = true;
+				releasePending();
+				reject(err || new Error("helpers_asset_load_failed"));
+			};
+
+			timer = setTimeout(function () {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				timer = null;
+				releasePending();
+				reject(new Error("helpers_asset_load_timeout"));
+			}, timeoutMs);
+
+			try {
+				var req = frappe.require(sf.DESK_OAUTH_BUNDLE);
+				if (req && typeof req.then === "function") {
+					req
+						.then(function () {
+							finishOk();
+						})
+						.catch(function (err) {
+							finishErr(err);
+						});
+				} else if (typeof frappe.require === "function") {
+					frappe.require(sf.DESK_OAUTH_BUNDLE, function () {
+						finishOk();
+					});
+				} else {
+					finishErr(new Error("frappe_require_unavailable"));
+				}
+			} catch (e) {
+				finishErr(e);
+			}
+		});
+
+		waEnsureInFlight = pending;
+		return pending;
+	};
+
+	sf.runConnectWhatsAppAccount = function (opts) {
+		opts = opts || {};
+		var ready = sf.getWhatsAppSignupHelpers();
+		if (sf.whatsappHelpersReady(ready) && ready.isPrepareInFlight()) {
+			frappe.show_alert({
+				message: __("WhatsApp signup prepare is already in progress."),
+				indicator: "orange",
+			});
+			return Promise.resolve({ status: "already_in_flight" });
+		}
+		if (waConnectBusy) {
+			frappe.show_alert({
+				message: __("WhatsApp signup prepare is already in progress."),
+				indicator: "orange",
+			});
+			return Promise.resolve({ status: "busy" });
+		}
+
+		waConnectBusy = true;
+		var connectToken = {};
+		waActiveConnectToken = connectToken;
+
+		return sf
+			.ensureWhatsAppSignupHelpers({ timeoutMs: opts.timeoutMs })
+			.then(function (oauth) {
+				if (waActiveConnectToken !== connectToken) {
+					return { status: "superseded" };
+				}
+				if (oauth.isPrepareInFlight()) {
+					frappe.show_alert({
+						message: __("WhatsApp signup prepare is already in progress."),
+						indicator: "orange",
+					});
+					return { status: "already_in_flight" };
+				}
+
+				oauth.setPrepareInFlight(true);
+				return new Promise(function (resolve) {
+					frappe.call({
+						method: "meta_omnichannel.onboarding.whatsapp_oauth.begin_whatsapp_connect",
+						args: {},
+						freeze: true,
+						freeze_message: __("Preparing WhatsApp Embedded Signup..."),
+						callback: function (r) {
+							oauth.setPrepareInFlight(false);
+							var payload = (r && r.message) || {};
+							if (payload.api_key || payload.connector_api_key) {
+								delete payload.api_key;
+								delete payload.connector_api_key;
+							}
+							var decision = oauth.interpretPrepareResponse(payload);
+							frappe.msgprint({
+								title: decision.title,
+								indicator: decision.indicator,
+								message: frappe.utils.escape_html(decision.message),
+							});
+							if (decision.navigate && decision.launcher_url) {
+								var opened = oauth.openLauncher(decision.launcher_url);
+								if (opened && opened.mode === "popup") {
+									frappe.show_alert({
+										message: __(
+											"WhatsApp launcher opened. Complete Meta signup, then return to this site."
+										),
+										indicator: "blue",
+									});
+								}
+							}
+							resolve({
+								status: "prepared",
+								decision: decision,
+								payload: payload,
+							});
+						},
+						error: function () {
+							oauth.setPrepareInFlight(false);
+							frappe.msgprint({
+								title: __("WhatsApp Authorization"),
+								indicator: "red",
+								message: __("Could not prepare WhatsApp Embedded Signup."),
+							});
+							resolve({ status: "rpc_error" });
+						},
+					});
+				});
+			})
+			.catch(function (err) {
+				var timedOut =
+					err &&
+					(err.message === "helpers_asset_load_timeout" ||
+						String(err.message || err).indexOf("helpers_asset_load_timeout") >= 0);
+				frappe.msgprint({
+					title: __("WhatsApp Authorization"),
+					indicator: "red",
+					message: timedOut
+						? __(
+								"WhatsApp signup Desk helpers timed out while loading. Click Connect WhatsApp again to retry. If this continues, rebuild meta_omnichannel assets (bench build --app meta_omnichannel)."
+						  )
+						: __(
+								"WhatsApp signup Desk helpers could not be loaded. Hard-reload Desk, then try again. If this continues, rebuild meta_omnichannel assets (bench build --app meta_omnichannel)."
+						  ),
+				});
+				return {
+					status: timedOut ? "helpers_timeout" : "helpers_unavailable",
+				};
+			})
+			.finally(function () {
+				if (waActiveConnectToken === connectToken) {
+					waConnectBusy = false;
+					waActiveConnectToken = null;
+				}
+			});
+	};
+
 	sf.runConnectMetaAccount = function (opts) {
 		opts = opts || {};
 		var ready = sf.getFacebookOAuthHelpers();
@@ -558,16 +786,19 @@ frappe.provide("meta_omnichannel.settings_form");
 
 		var facebookPayload = null;
 		var instagramPayload = null;
+		var whatsappPayload = null;
 		var facebookDone = false;
 		var instagramDone = false;
+		var whatsappDone = false;
 
 		var finish = function () {
-			if (!facebookDone || !instagramDone) {
+			if (!facebookDone || !instagramDone || !whatsappDone) {
 				return;
 			}
 			sf.renderConnectedAccountsBody(frm, {
 				facebook: facebookPayload,
 				instagram: instagramPayload,
+				whatsapp: whatsappPayload,
 			});
 		};
 
@@ -611,6 +842,29 @@ frappe.provide("meta_omnichannel.settings_form");
 					manage_actions_enabled: false,
 				};
 				instagramDone = true;
+				finish();
+			},
+		});
+
+		frappe.call({
+			method: "meta_omnichannel.onboarding.whatsapp_accounts.list_whatsapp_connections",
+			args: {},
+			callback: function (r) {
+				whatsappPayload = (r && r.message) || {};
+				whatsappDone = true;
+				finish();
+			},
+			error: function () {
+				whatsappPayload = {
+					ok: false,
+					error: __("Could not load WhatsApp connected accounts."),
+					error_code: "rpc_error",
+					retryable: true,
+					connections: [],
+					read_only: true,
+					manage_actions_enabled: false,
+				};
+				whatsappDone = true;
 				finish();
 			},
 		});
@@ -679,6 +933,7 @@ frappe.provide("meta_omnichannel.settings_form");
 						? payload
 						: null;
 		var instagram = (payload && payload.instagram) || null;
+		var whatsapp = (payload && payload.whatsapp) || null;
 
 		body.append($('<h4 style="margin-top:0.5rem;"></h4>').text(__("Facebook")));
 		if (!facebook || !facebook.ok) {
@@ -754,6 +1009,190 @@ frappe.provide("meta_omnichannel.settings_form");
 				});
 			}
 		}
+
+		body.append($('<h4 style="margin-top:1.25rem;"></h4>').text(__("WhatsApp")));
+		if (!whatsapp || !whatsapp.ok) {
+			var waErr =
+				(whatsapp && (whatsapp.error || whatsapp.message)) ||
+				__("Could not load WhatsApp connected accounts.");
+			body.append(
+				$('<div class="alert alert-danger" role="alert"></div>').text(waErr)
+			);
+			if (
+				whatsapp &&
+				whatsapp.error_code === "feature_not_enabled"
+			) {
+				body.append(
+					$('<p class="text-muted" style="margin:0.35rem 0 0.75rem;"></p>').text(
+						__(
+							"WhatsApp commercial connections are not enabled on the Connector yet. Facebook and Instagram remain available."
+						)
+					)
+				);
+			} else if (!whatsapp || whatsapp.retryable !== false) {
+				var retryWa = $(
+					'<button type="button" class="btn btn-default btn-sm"></button>'
+				).text(__("Retry WhatsApp"));
+				retryWa.on("click", function () {
+					sf.loadConnectedAccounts(frm, { force: true });
+				});
+				body.append(retryWa);
+			}
+		} else {
+			if (whatsapp.message) {
+				body.append(
+					$('<p class="text-muted" style="margin:0.35rem 0 0.75rem;"></p>').text(
+						whatsapp.message
+					)
+				);
+			}
+			var waRows = whatsapp.connections || [];
+			if (!waRows.length) {
+				body.append(
+					$('<div class="alert alert-info" role="status"></div>').text(
+						__(
+							"No WhatsApp phones are connected yet. Use Connect WhatsApp to authorize a WABA phone."
+						)
+					)
+				);
+			} else {
+				waRows.forEach(function (row) {
+					body.append(sf.buildWhatsAppConnectionCard(frm, row));
+				});
+			}
+		}
+	};
+
+	sf.buildWhatsAppConnectionCard = function (frm, row) {
+		var card = $(
+			'<div class="mo-ca-card mo-ca-card-whatsapp" style="border: 1px solid var(--border-color, #d1d8dd); border-radius: 6px; padding: 0.85rem 1rem; margin: 0.75rem 0;"></div>'
+		);
+		var head = $(
+			'<div class="mo-ca-card-head" style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:flex-start; justify-content:space-between;"></div>'
+		);
+		var meta = $('<div class="mo-ca-meta" style="min-width:12rem; flex:1;"></div>');
+		var label =
+			row.display_phone_number ||
+			row.verified_name ||
+			row.phone_number_id ||
+			"";
+		meta.append(
+			$('<div style="display:flex; align-items:center; gap:0.5rem;"></div>')
+				.append(
+					$(
+						'<span class="mo-ca-wa-icon" aria-hidden="true" style="display:inline-flex; width:1.35rem; height:1.35rem; border-radius:3px; background:#25d366; color:#fff; font-weight:700; font-size:0.7rem; align-items:center; justify-content:center;">WA</span>'
+					)
+				)
+				.append($("<strong></strong>").text(label))
+		);
+		meta.append(
+			$('<div class="text-muted" style="margin-top:0.25rem;"></div>').html(
+				__("Phone number ID") +
+					": <code>" +
+					sf.escape(row.phone_number_id || "") +
+					"</code>"
+			)
+		);
+		if (row.waba_id) {
+			meta.append(
+				$('<div class="text-muted"></div>').html(
+					__("WABA ID") + ": <code>" + sf.escape(row.waba_id) + "</code>"
+				)
+			);
+		}
+		if (row.verified_name) {
+			meta.append($("<div></div>").text(__("Verified name") + ": " + row.verified_name));
+		}
+		meta.append(
+			$("<div></div>").text(
+				__("Status") + ": " + __(String(row.connection_status || ""))
+			)
+		);
+		meta.append(
+			$("<div></div>").text(
+				__("Token health") + ": " + __(String(row.token_health || "unknown"))
+			)
+		);
+		meta.append(
+			$("<div></div>").text(
+				__("Webhook") +
+					": " +
+					__(String(row.webhook_status || "unknown")) +
+					(row.webhook_verified ? " (" + __("verified") + ")" : "")
+			)
+		);
+		if (row.registration_status) {
+			meta.append(
+				$("<div></div>").text(
+					__("Registration") + ": " + __(String(row.registration_status))
+				)
+			);
+		}
+		if (row.channel && row.channel.name) {
+			meta.append(
+				$('<div class="text-muted"></div>').text(
+					__("Local channel") +
+						": " +
+						row.channel.name +
+						" (" +
+						__(String(row.channel.status || "")) +
+						")"
+				)
+			);
+		}
+		head.append(meta);
+
+		var actions = $('<div class="mo-ca-actions" style="display:flex; gap:0.35rem; flex-wrap:wrap;"></div>');
+		var details = $(
+			'<button type="button" class="btn btn-default btn-sm"></button>'
+		).text(__("Connection Details"));
+		details.on("click", function () {
+			sf.showWhatsAppConnectionDetails(row);
+		});
+		actions.append(details);
+		head.append(actions);
+		card.append(head);
+		card.append(
+			$('<div class="text-muted" style="margin-top:0.5rem; font-size:0.9em;"></div>').text(
+				__(
+					"WhatsApp management (disconnect, reconnect, permanent delete) is not available in this phase. Messaging remains gated."
+				)
+			)
+		);
+		return card;
+	};
+
+	sf.showWhatsAppConnectionDetails = function (row) {
+		var lines = [
+			__("Display number") + ": " + (row.display_phone_number || ""),
+			__("Verified name") + ": " + (row.verified_name || ""),
+			__("Phone number ID") + ": " + (row.phone_number_id || ""),
+			__("WABA ID") + ": " + (row.waba_id || ""),
+			__("Status") + ": " + (row.connection_status || ""),
+			__("Token health") + ": " + (row.token_health || ""),
+			__("Webhook") + ": " + (row.webhook_status || ""),
+			__("Webhook verified") + ": " + (row.webhook_verified ? __("Yes") : __("No")),
+			__("Registration") + ": " + (row.registration_status || ""),
+		];
+		if (row.channel && row.channel.name) {
+			lines.push(
+				__("Local channel") +
+					": " +
+					row.channel.name +
+					" (" +
+					(row.channel.status || "") +
+					")"
+			);
+		}
+		frappe.msgprint({
+			title: __("WhatsApp Connection Details"),
+			indicator: "blue",
+			message: lines
+				.map(function (line) {
+					return "<div>" + sf.escape(line) + "</div>";
+				})
+				.join(""),
+		});
 	};
 
 	sf.buildInstagramConnectionCard = function (frm, row) {
@@ -1448,7 +1887,7 @@ frappe.ui.form.on("Omnichannel Settings", {
 		frm.add_custom_button(
 			__("Connect WhatsApp"),
 			() => {
-				meta_omnichannel.settings_form.showConnectionComingSoon("Connect WhatsApp");
+				meta_omnichannel.settings_form.runConnectWhatsAppAccount();
 			},
 			connect_group
 		);

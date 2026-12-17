@@ -327,3 +327,168 @@ frappe.provide("meta_omnichannel.instagram_oauth");
 
 	ns.__helpers_version__ = HELPERS_VERSION;
 })(meta_omnichannel.instagram_oauth);
+
+frappe.provide("meta_omnichannel.whatsapp_signup");
+
+(function (ns) {
+	"use strict";
+
+	var HELPERS_VERSION = 1;
+	if (
+		ns.__helpers_version__ === HELPERS_VERSION &&
+		typeof ns.interpretPrepareResponse === "function" &&
+		typeof ns.isPrepareInFlight === "function" &&
+		typeof ns.setPrepareInFlight === "function" &&
+		typeof ns.isApprovedWhatsAppLauncherUrl === "function"
+	) {
+		return;
+	}
+
+	// Keep host allowlist + path rules in sync with
+	// meta_omnichannel.whatsapp.commercial_oauth.is_approved_whatsapp_launcher_url
+	var APPROVED_LAUNCHER_HOSTS = {
+		"connect.tarteebagency.com": true,
+	};
+	var LAUNCHER_PATH = /^\/api\/whatsapp\/commercial\/signup\/launcher\/?$/i;
+	var prepareInFlight = false;
+
+	ns.isApprovedWhatsAppLauncherUrl = function (url) {
+		if (!url || typeof url !== "string") {
+			return false;
+		}
+		var text = url.trim();
+		if (!text || text.length > 2048) {
+			return false;
+		}
+		var parsed;
+		try {
+			parsed = new URL(text);
+		} catch (e) {
+			return false;
+		}
+		if ((parsed.protocol || "").toLowerCase() !== "https:") {
+			return false;
+		}
+		if (parsed.username || parsed.password) {
+			return false;
+		}
+		var host = (parsed.hostname || "").toLowerCase().replace(/\.$/, "");
+		if (!APPROVED_LAUNCHER_HOSTS[host]) {
+			return false;
+		}
+		var path = parsed.pathname || "";
+		if (!LAUNCHER_PATH.test(path)) {
+			return false;
+		}
+		return String(parsed.search || "").toLowerCase().indexOf("ticket=") >= 0;
+	};
+
+	ns.shouldNavigateToLauncher = function (payload) {
+		if (!payload || typeof payload !== "object") {
+			return false;
+		}
+		if (payload.erpnext_return_ready !== true) {
+			return false;
+		}
+		if (payload.ok !== true) {
+			return false;
+		}
+		return ns.isApprovedWhatsAppLauncherUrl(payload.launcher_url);
+	};
+
+	ns.isPrepareInFlight = function () {
+		return prepareInFlight === true;
+	};
+
+	ns.setPrepareInFlight = function (value) {
+		prepareInFlight = value === true;
+	};
+
+	ns.interpretPrepareResponse = function (payload) {
+		payload = payload || {};
+		var message =
+			payload.message ||
+			payload.error ||
+			__("WhatsApp signup prepare finished");
+
+		if (payload.error_code === "feature_not_enabled") {
+			return {
+				navigate: false,
+				launcher_url: null,
+				indicator: "orange",
+				title: __("WhatsApp Commercial Signup Not Enabled"),
+				message:
+					payload.error ||
+					__(
+						"WhatsApp commercial Embedded Signup is not enabled on the Connector (ENABLE_WHATSAPP_COMMERCIAL_SIGNUP). Existing Facebook and Instagram features are unchanged."
+					),
+			};
+		}
+
+		if (payload.error_code === "tenant_ineligible") {
+			return {
+				navigate: false,
+				launcher_url: null,
+				indicator: "orange",
+				title: __("WhatsApp Signup Unavailable"),
+				message:
+					payload.error ||
+					__("This tenant is not eligible for WhatsApp commercial signup."),
+			};
+		}
+
+		if (payload.erpnext_return_ready !== true || payload.ok !== true) {
+			return {
+				navigate: false,
+				launcher_url: null,
+				indicator: "orange",
+				title: __("WhatsApp Authorization"),
+				message: message,
+			};
+		}
+
+		if (!ns.isApprovedWhatsAppLauncherUrl(payload.launcher_url)) {
+			return {
+				navigate: false,
+				launcher_url: null,
+				indicator: "red",
+				title: __("WhatsApp Authorization"),
+				message: __(
+					"The Connector returned an invalid WhatsApp launcher URL. Navigation was blocked."
+				),
+			};
+		}
+
+		return {
+			navigate: true,
+			launcher_url: String(payload.launcher_url).trim(),
+			indicator: "green",
+			title: __("WhatsApp Authorization"),
+			message:
+				payload.message ||
+				__(
+					"Continue in the secure Connector launcher. You will return to this site afterward to select a phone number. Messaging delivery is not verified in this step."
+				),
+		};
+	};
+
+	ns.openLauncher = function (launcherUrl) {
+		var url = String(launcherUrl || "").trim();
+		if (!ns.isApprovedWhatsAppLauncherUrl(url)) {
+			return { opened: false, mode: "blocked" };
+		}
+		var win = null;
+		try {
+			win = window.open(url, "wa_commercial_signup_launcher", "noopener,noreferrer");
+		} catch (e) {
+			win = null;
+		}
+		if (win) {
+			return { opened: true, mode: "popup", window: win };
+		}
+		window.location.assign(url);
+		return { opened: true, mode: "navigate" };
+	};
+
+	ns.__helpers_version__ = HELPERS_VERSION;
+})(meta_omnichannel.whatsapp_signup);

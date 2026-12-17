@@ -40,6 +40,10 @@ website_route_rules = [
 		"from_route": "/omnichannel/instagram/oauth/return",
 		"to_route": "instagram_oauth_return",
 	},
+	{
+		"from_route": "/omnichannel/whatsapp/signup/return",
+		"to_route": "whatsapp_signup_return",
+	},
 	{"from_route": "/omnichannel/<path:app_path>", "to_route": "omnichannel"},
 	{"from_route": "/omnichannel", "to_route": "omnichannel"},
 ]

@@ -1,0 +1,475 @@
+{% extends "templates/web.html" %}
+
+{% block title %}{{ _("WhatsApp Authorization") }}{% endblock %}
+
+{% block page_content %}
+{% set r = result or {} %}
+{% set status = (r.status or "failed") | e %}
+{% set alert_kind = "success" if r.ok else ("warning" if status in ("pending", "launcher_pending", "launcher_ready", "authorizing", "expired") else "danger") %}
+{% set can_continue = r.ok and r.authorization_complete and r.connection_executable and r.session_id %}
+
+<div class="whatsapp-signup-return" style="max-width: 42rem; margin: 2rem auto; padding: 0 1rem; overflow-x: hidden; word-break: break-word;"
+	data-session-id="{{ (r.session_id or '') | e }}"
+	data-can-continue="{{ '1' if can_continue else '0' }}">
+  <h1>{{ _("WhatsApp Authorization") }}</h1>
+  <p class="text-muted">
+    {{ _("This page continues WhatsApp commercial Embedded Signup for this ERPNext site.") }}
+    {{ _("Messaging delivery is not verified during connect.") }}
+  </p>
+
+  <div class="alert alert-{{ alert_kind }}" role="status" id="wa-signup-auth-alert">
+    <p><strong>{{ _("Authorization status") }}:</strong> {{ status }}</p>
+    {% if r.message %}
+    <p>{{ r.message | e }}</p>
+    {% elif r.error %}
+    <p>{{ r.error | e }}</p>
+    {% endif %}
+    {% if status in ("pending", "launcher_pending", "launcher_ready", "authorizing") %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Authorization is still in progress. Use Check status again after finishing Meta Embedded Signup.") }}
+    </p>
+    {% elif status == "expired" or r.error_code == "session_not_bound" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("This signup session is no longer valid. Start Connect WhatsApp again from Omnichannel Settings.") }}
+    </p>
+    {% elif status == "cancelled" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("Signup was cancelled. You can try again from Omnichannel Settings.") }}
+    </p>
+    {% elif status == "authorized" %}
+    <p class="text-muted" style="margin-bottom: 0;">
+      {{ _("WhatsApp authorization succeeded. Confirm a phone number below.") }}
+    </p>
+    {% endif %}
+  </div>
+
+  <div id="wa-phone-onboarding" style="margin: 1.25rem 0;">
+    <h2 style="font-size: 1.1rem;">{{ _("Phone connection") }}</h2>
+    <p id="wa-phone-phase" class="text-muted">
+      {% if can_continue %}
+      {{ _("Preparing WhatsApp phone discovery…") }}
+      {% else %}
+      {{ _("Phone discovery starts after WhatsApp authorization is complete.") }}
+      {% endif %}
+    </p>
+    <div id="wa-phone-list" style="display: none; margin: 0.75rem 0;"></div>
+    <div id="wa-phone-actions" style="margin: 0.75rem 0;"></div>
+    <div id="wa-phone-status" class="alert" style="display: none;" role="status"></div>
+  </div>
+
+  <div id="wa-pin-dialog" style="display: none; margin: 1rem 0; padding: 1rem; border: 1px solid var(--border-color, #d1d8dd); border-radius: 6px;">
+    <h3 style="font-size: 1rem; margin-top: 0;">{{ _("Cloud API registration PIN") }}</h3>
+    <p class="text-muted">
+      {{ _("Enter the six-digit PIN from Meta two-step verification for this phone. The PIN is not stored.") }}
+    </p>
+    <label for="wa-registration-pin" class="sr-only">{{ _("Registration PIN") }}</label>
+    <input id="wa-registration-pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" class="form-control" style="max-width: 12rem;" />
+    <div style="margin-top: 0.75rem;">
+      <button type="button" class="btn btn-primary" id="wa-submit-pin">{{ _("Confirm with PIN") }}</button>
+      <button type="button" class="btn btn-default" id="wa-cancel-pin">{{ _("Cancel") }}</button>
+    </div>
+  </div>
+
+  <h2 style="font-size: 1.1rem;">{{ _("What this means") }}</h2>
+  <dl>
+    <dt>{{ _("WhatsApp authorization complete") }}</dt>
+    <dd>{{ _("Yes") if r.authorization_complete else _("No") }}</dd>
+    <dt>{{ _("Connection executable") }}</dt>
+    <dd>{{ _("Yes") if r.connection_executable else _("No") }}</dd>
+    {% if r.waba_id %}
+    <dt>{{ _("WABA ID") }}</dt>
+    <dd><code>{{ r.waba_id | e }}</code></dd>
+    {% endif %}
+  </dl>
+
+  <p style="margin-top: 1.5rem;">
+    <a class="btn btn-default" href="{{ refresh_url | e }}">{{ _("Check status again") }}</a>
+    <a class="btn btn-primary" href="{{ settings_route | e }}">{{ _("Back to Omnichannel Settings") }}</a>
+    <a class="btn btn-default" href="{{ inbox_route | e }}" target="_blank" rel="noopener">{{ _("Open Inbox") }}</a>
+  </p>
+</div>
+
+<script>
+(function () {
+	"use strict";
+
+	function t(msg) {
+		var text = msg == null ? "" : String(msg);
+		try {
+			var fr =
+				typeof window !== "undefined" && window.frappe
+					? window.frappe
+					: typeof frappe !== "undefined"
+						? frappe
+						: null;
+			if (fr && typeof fr._ === "function") {
+				return fr._(text);
+			}
+		} catch (e1) {
+			/* ignore */
+		}
+		return text;
+	}
+
+	var root = document.querySelector(".whatsapp-signup-return");
+	if (!root) {
+		return;
+	}
+
+	var sessionId = root.getAttribute("data-session-id") || "";
+	var canContinue = root.getAttribute("data-can-continue") === "1";
+	var listEl = document.getElementById("wa-phone-list");
+	var actionsEl = document.getElementById("wa-phone-actions");
+	var phaseEl = document.getElementById("wa-phone-phase");
+	var statusEl = document.getElementById("wa-phone-status");
+	var pinDialog = document.getElementById("wa-pin-dialog");
+	var pinInput = document.getElementById("wa-registration-pin");
+	var settingsRoute = {{ settings_route | tojson }};
+	var selectionToken = null;
+	var selectedPhoneId = null;
+	var pendingPinPhoneId = null;
+	var FRAPPE_WAIT_MS = 15000;
+	var FRAPPE_POLL_MS = 100;
+	var STATUS_POLL_MS = 2500;
+	var STATUS_POLL_MAX = 24;
+	var statusPollCount = 0;
+
+	function esc(value) {
+		var d = document.createElement("div");
+		d.textContent = value == null ? "" : String(value);
+		return d.innerHTML;
+	}
+
+	function setStatus(kind, message) {
+		if (!statusEl) {
+			return;
+		}
+		statusEl.style.display = "block";
+		statusEl.className = "alert alert-" + (kind || "info");
+		statusEl.innerHTML = "<p>" + esc(message) + "</p>";
+	}
+
+	function setPhase(text) {
+		if (phaseEl) {
+			phaseEl.textContent = text || "";
+		}
+	}
+
+	function clearPin() {
+		if (pinInput) {
+			pinInput.value = "";
+		}
+		pendingPinPhoneId = null;
+		if (pinDialog) {
+			pinDialog.style.display = "none";
+		}
+	}
+
+	function showPinDialog(phoneId) {
+		pendingPinPhoneId = phoneId;
+		if (pinDialog) {
+			pinDialog.style.display = "block";
+		}
+		if (pinInput) {
+			pinInput.value = "";
+			pinInput.focus();
+		}
+	}
+
+	function frappeCallReady() {
+		return !!(
+			typeof window !== "undefined" &&
+			window.frappe &&
+			typeof window.frappe.call === "function"
+		);
+	}
+
+	function waitForFrappeCall(opts) {
+		opts = opts || {};
+		var timeoutMs =
+			typeof opts.timeoutMs === "number" ? opts.timeoutMs : FRAPPE_WAIT_MS;
+		var pollMs = typeof opts.pollMs === "number" ? opts.pollMs : FRAPPE_POLL_MS;
+		return new Promise(function (resolve, reject) {
+			if (frappeCallReady()) {
+				resolve(window.frappe);
+				return;
+			}
+			var started = Date.now();
+			var timer = setInterval(function () {
+				if (frappeCallReady()) {
+					clearInterval(timer);
+					resolve(window.frappe);
+					return;
+				}
+				if (Date.now() - started >= timeoutMs) {
+					clearInterval(timer);
+					reject(new Error("frappe_call_timeout"));
+				}
+			}, pollMs);
+		});
+	}
+
+	function maybePollStatus() {
+		if (canContinue || !sessionId) {
+			return;
+		}
+		var status = "{{ status }}";
+		if (
+			["authorized", "cancelled", "expired", "failed"].indexOf(status) >= 0
+		) {
+			return;
+		}
+		if (statusPollCount >= STATUS_POLL_MAX) {
+			return;
+		}
+		statusPollCount += 1;
+		window.setTimeout(function () {
+			window.location.reload();
+		}, STATUS_POLL_MS);
+	}
+
+	function discover() {
+		if (!canContinue || !sessionId) {
+			return;
+		}
+		setPhase(t("Discovering WhatsApp phones…"));
+		waitForFrappeCall()
+			.then(function (fr) {
+				fr.call({
+					method:
+						"meta_omnichannel.onboarding.whatsapp_accounts.discover_whatsapp_phones",
+					args: { session_id: sessionId },
+					callback: function (r) {
+						var payload = (r && r.message) || {};
+						if (!payload.ok) {
+							setPhase(t("Could not discover WhatsApp phones."));
+							setStatus(
+								"danger",
+								payload.error || t("Phone discovery failed.")
+							);
+							return;
+						}
+						selectionToken = payload.selection_token || null;
+						var phones = payload.phones || [];
+						if (!phones.length) {
+							setPhase(
+								t("No WhatsApp phones were returned for this authorization.")
+							);
+							listEl.style.display = "none";
+							return;
+						}
+						setPhase(
+							t(
+								"Select a WhatsApp phone, then confirm. Confirmation is required even for a single phone."
+							)
+						);
+						var html = '<div class="list-group">';
+						phones.forEach(function (row) {
+							var id = String(row.phone_number_id || "");
+							var label =
+								row.display_phone_number ||
+								row.verified_name ||
+								id;
+							var meta = [];
+							if (row.verified_name) {
+								meta.push(esc(row.verified_name));
+							}
+							if (row.waba_id) {
+								meta.push("WABA " + esc(row.waba_id));
+							}
+							if (row.registration_status) {
+								meta.push(esc(row.registration_status));
+							}
+							if (row.connection_status) {
+								meta.push(esc(row.connection_status));
+							}
+							html +=
+								'<label class="list-group-item" style="display:block;cursor:pointer;">' +
+								'<input type="radio" name="wa-phone" value="' +
+								esc(id) +
+								'"> <strong>' +
+								esc(label) +
+								"</strong><br><span class=\"text-muted\">" +
+								esc(id) +
+								(meta.length ? " · " + meta.join(" · ") : "") +
+								"</span></label>";
+						});
+						html += "</div>";
+						listEl.innerHTML = html;
+						listEl.style.display = "block";
+						actionsEl.innerHTML =
+							'<button type="button" class="btn btn-primary" id="wa-confirm-phone">' +
+							esc(t("Connect selected WhatsApp phone")) +
+							"</button>";
+						var btn = document.getElementById("wa-confirm-phone");
+						if (btn) {
+							btn.addEventListener("click", function () {
+								confirmSelected(null);
+							});
+						}
+					},
+					error: function () {
+						setPhase(t("Could not discover WhatsApp phones."));
+						setStatus("danger", t("Phone discovery request failed."));
+					},
+				});
+			})
+			.catch(function () {
+				setStatus(
+					"danger",
+					t("Desk helpers are not ready yet. Refresh this page and try again.")
+				);
+			});
+	}
+
+	function confirmSelected(registrationPin) {
+		var checked = listEl.querySelector('input[name="wa-phone"]:checked');
+		var phoneId =
+			(checked && checked.value) || pendingPinPhoneId || selectedPhoneId;
+		if (!phoneId) {
+			setStatus("warning", t("Select a WhatsApp phone before confirming."));
+			return;
+		}
+		selectedPhoneId = phoneId;
+		if (!selectionToken) {
+			setStatus(
+				"danger",
+				t("Phone selection is incomplete. Discover phones again.")
+			);
+			return;
+		}
+		setPhase(t("Connecting WhatsApp phone…"));
+		var args = {
+			selection_token: selectionToken,
+			phone_number_id: phoneId,
+		};
+		if (registrationPin) {
+			args.registration_pin = registrationPin;
+		}
+		waitForFrappeCall()
+			.then(function (fr) {
+				fr.call({
+					method:
+						"meta_omnichannel.onboarding.whatsapp_accounts.confirm_whatsapp_phone",
+					args: args,
+					freeze: true,
+					freeze_message: t("Connecting WhatsApp phone…"),
+					callback: function (r) {
+						args.registration_pin = null;
+						clearPin();
+						var payload = (r && r.message) || {};
+						if (
+							!payload.ok &&
+							payload.error_code === "phone_registration_required"
+						) {
+							setStatus(
+								"warning",
+								payload.error ||
+									t("A six-digit registration PIN is required.")
+							);
+							showPinDialog(phoneId);
+							return;
+						}
+						if (!payload.ok) {
+							setStatus(
+								"warning",
+								payload.error ||
+									t(
+										"WhatsApp connection did not finish. You can retry from Omnichannel Settings."
+									)
+							);
+							if (payload.reconcile_token) {
+								actionsEl.innerHTML =
+									'<button type="button" class="btn btn-primary" id="wa-retry-channel">' +
+									esc(t("Retry Channel creation")) +
+									"</button>";
+								var retry = document.getElementById("wa-retry-channel");
+								if (retry) {
+									retry.addEventListener("click", function () {
+										waitForFrappeCall().then(function (fr2) {
+											fr2.call({
+												method:
+													"meta_omnichannel.onboarding.whatsapp_accounts.retry_whatsapp_phone_channel",
+												args: {
+													reconcile_token: payload.reconcile_token,
+												},
+												freeze: true,
+												callback: function (rr) {
+													var out = (rr && rr.message) || {};
+													if (out.ok) {
+														setStatus(
+															"success",
+															out.message ||
+																t("WhatsApp Channel ready.")
+														);
+														window.location.href = settingsRoute;
+													} else {
+														setStatus(
+															"danger",
+															out.error || t("Retry failed.")
+														);
+													}
+												},
+											});
+										});
+									});
+								}
+							}
+							return;
+						}
+						setStatus(
+							"success",
+							payload.message || t("WhatsApp phone connected.")
+						);
+						window.setTimeout(function () {
+							window.location.href = settingsRoute;
+						}, 800);
+					},
+					error: function () {
+						args.registration_pin = null;
+						clearPin();
+						setStatus(
+							"danger",
+							t("Could not complete WhatsApp phone connection.")
+						);
+					},
+				});
+			})
+			.catch(function () {
+				clearPin();
+				setStatus(
+					"danger",
+					t("Desk helpers are not ready yet. Refresh this page and try again.")
+				);
+			});
+	}
+
+	var submitPin = document.getElementById("wa-submit-pin");
+	if (submitPin) {
+		submitPin.addEventListener("click", function () {
+			var pin = pinInput ? String(pinInput.value || "").trim() : "";
+			if (!/^\d{6}$/.test(pin)) {
+				setStatus(
+					"warning",
+					t("Enter exactly six numeric digits for the registration PIN.")
+				);
+				return;
+			}
+			confirmSelected(pin);
+		});
+	}
+	var cancelPin = document.getElementById("wa-cancel-pin");
+	if (cancelPin) {
+		cancelPin.addEventListener("click", function () {
+			clearPin();
+		});
+	}
+
+	if (canContinue) {
+		discover();
+	} else {
+		maybePollStatus();
+	}
+})();
+</script>
+{% endblock %}

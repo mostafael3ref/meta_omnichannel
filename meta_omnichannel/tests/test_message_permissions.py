@@ -31,9 +31,10 @@ class TestHasMessagePermission(unittest.TestCase):
 		import meta_omnichannel.meta_connectors.permissions as admin_perm
 
 		importlib.reload(admin_perm)
-		import meta_omnichannel.permissions as perm_mod
-
-		importlib.reload(perm_mod)
+		# Prior suites may delete/stub meta_omnichannel.permissions in sys.modules
+		# (e.g. Instagram outbound + list_messages helpers). Prefer a clean import.
+		sys.modules.pop("meta_omnichannel.permissions", None)
+		perm_mod = importlib.import_module("meta_omnichannel.permissions")
 		cls.perm = perm_mod
 		cls.admin_perm = admin_perm
 

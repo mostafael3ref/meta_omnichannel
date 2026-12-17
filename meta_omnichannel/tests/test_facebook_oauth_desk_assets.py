@@ -874,7 +874,9 @@ class TestFacebookOAuthDeskAssetSourceContracts(unittest.TestCase):
 		self.assertIn("Connection setup coming soon.", src)
 		self.assertIn("runConnectInstagramAccount", src)
 		self.assertIn("begin_instagram_connect", src)
-		# Instagram uses its own OAuth entrypoint; WhatsApp remains Coming Soon.
+		self.assertIn("runConnectWhatsAppAccount", src)
+		self.assertIn("begin_whatsapp_connect", src)
+		# Instagram and WhatsApp each use dedicated entrypoints (not Facebook OAuth).
 		instagram_block = src.split('__("Connect Instagram")', 1)[1].split(
 			'__("Connect WhatsApp")', 1
 		)[0]
@@ -887,7 +889,8 @@ class TestFacebookOAuthDeskAssetSourceContracts(unittest.TestCase):
 		self.assertNotIn("runConnectMetaAccount", whatsapp_block)
 		self.assertNotIn("begin_meta_connect", whatsapp_block)
 		self.assertNotIn("runConnectInstagramAccount", whatsapp_block)
-		self.assertIn("showConnectionComingSoon", whatsapp_block)
+		self.assertIn("runConnectWhatsAppAccount", whatsapp_block)
+		self.assertNotIn("showConnectionComingSoon", whatsapp_block)
 		# Preserve existing admin actions.
 		self.assertIn('__("Open Inbox")', src)
 		self.assertIn('__("Test Connection")', src)

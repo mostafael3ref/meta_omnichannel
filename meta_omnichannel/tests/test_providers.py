@@ -27,10 +27,18 @@ class TestProviders(unittest.TestCase):
 		self.assertIn(ProviderCapability.GET_MESSAGES, ig["missing_contracts"])
 		self.assertIn(ProviderCapability.SEND_TEXT, ig["missing_contracts"])
 
-	def test_whatsapp_still_disabled(self):
+	def test_whatsapp_messaging_still_disabled_onboarding_wired(self):
 		statuses = {row["provider"]: row for row in get_provider_statuses()}
-		self.assertFalse(statuses["WhatsApp"]["external_enabled"])
-		self.assertTrue(statuses["WhatsApp"]["missing_contracts"])
+		wa = statuses["WhatsApp"]
+		self.assertFalse(wa["external_enabled"])
+		self.assertTrue(wa["missing_contracts"])
+		self.assertTrue(wa.get("onboarding_implemented"))
+		self.assertFalse(wa.get("messaging_available"))
+		self.assertEqual(
+			wa["capabilities"][ProviderCapability.OAUTH_CONNECT],
+			"/api/whatsapp/commercial/signup/prepare",
+		)
+		self.assertIsNone(wa["capabilities"][ProviderCapability.SEND_TEXT])
 
 
 if __name__ == "__main__":
